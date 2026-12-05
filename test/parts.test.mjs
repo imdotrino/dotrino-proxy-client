@@ -80,10 +80,50 @@ test('por pubkey (puede quedarse esperando) se parte hasta el tope y no pasa de 
   assert.equal(received[0].payload.image.data, msg.image.data)
 
   a.sent = []
+  quickLocate(a)
   await assert.rejects(
     a.sendSealed(['PK-B'], big(QUEUE_MAX_CHARS + 1), { peerEncPub: keyB.encPub }),
     (e) => e.code === 'too-big-for-queue')
-  assert.equal(a.sent.length, 0, 'no se deja nada a medias en el proxio')
+  assert.deepEqual(a.sent.map((f) => JSON.parse(f.message).t), ['__cc_hello__'], 'solo el saludo: no se deja nada a medias en el proxio')
+})
+
+// Que `locate` no espere sus 6 s en las pruebas.
+const quickLocate = (c) => { c.locate = (pk, o) => Object.getPrototypeOf(c).locate.call(c, pk, { ...o, timeoutMs: 300 }) }
+
+test('por pubkey, uno que no cabe en la cola va por el token del aparato conectado', async () => {
+  const { a, keyB, received, errores, deliver } = await par()
+  quickLocate(a)
+  const msg = big(QUEUE_MAX_CHARS + 100)
+  const sending = a.sendSealed(['PK-B'], msg, { peerEncPub: keyB.encPub, app: 'own' })
+  // Primero lo busca: un saludo por pubkey, sin cola y a esa app.
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(a.sent.length, 1)
+  const hello = a.sent[0]
+  assert.deepEqual(hello.to_publickey, ['PK-B'])
+  assert.equal(hello.ephemeral, true, 'si no está conectado no hay nada que guardarle')
+  assert.equal(hello.app, 'own')
+  assert.equal(JSON.parse(hello.message).t, '__cc_hello__')
+  // Contesta desde su token…
+  a._handleFrame(JSON.stringify({ type: 'message', from: 'B', message: JSON.stringify({ t: '__cc_hello__', publickey: 'PK-B', speaks: ['binary'] }) }))
+  await sending
+  // …y el mensaje va a ese token, en partes, nada a la cola.
+  const frames = a.sent.filter((f) => f.to && f.to[0] === 'B' && !JSON.parse(f.message).t)
+  assert.ok(frames.length > 1, 'salió en partes por el token')
+  assert.equal(a.sent.filter((f) => f.to_publickey && f !== hello).length, 0, 'nada por pubkey')
+  await deliver(frames)
+  assert.deepEqual(errores, [])
+  assert.equal(received.length, 1)
+  assert.equal(received[0].payload.image.data, msg.image.data)
+})
+
+test('por pubkey a varios, si uno no está conectado no sale a ninguno', async () => {
+  const { a, keyB } = await par()
+  quickLocate(a)
+  const sending = a.sendSealed(['PK-B', 'PK-C'], big(QUEUE_MAX_CHARS + 100), { peerEncPub: keyB.encPub })
+  await new Promise((r) => setTimeout(r, 20))
+  a._handleFrame(JSON.stringify({ type: 'message', from: 'B', message: JSON.stringify({ t: '__cc_hello__', publickey: 'PK-B' }) }))
+  await assert.rejects(sending, (e) => e.code === 'too-big-for-queue' && /1 of the peers/.test(e.message))
+  assert.equal(a.sent.filter((f) => f.to && !JSON.parse(f.message).t).length, 0, 'no salió a B tampoco')
 })
 
 test('si el token muere a mitad de uno que no cabe en la cola, no se deja en el proxio', async () => {

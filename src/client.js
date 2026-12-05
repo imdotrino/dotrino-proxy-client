@@ -869,11 +869,23 @@ export class WebSocketProxyClient {
   async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, ...opts } = {}) {
     const list = Array.isArray(toPubkeys) ? toPubkeys : [toPubkeys]
     // Por pubkey el mensaje puede quedarse ESPERANDO en el proxio, y ahí se deja como mucho
-    // 8 MB de archivo (parts.js). Lo que pasa de eso no se manda: se dice, y la app decide.
+    // 8 MB de archivo (parts.js). Lo que pasa de eso NO PUEDE ESPERAR: va por el token de cada
+    // destinatario conectado (en vivo, 25 MB por el proxio, sin tope por canal directo), que
+    // se averigua saludándolo (`locate`). Si alguno no está conectado no sale a ninguno —se
+    // resuelven todos antes de mandar nada— y se dice con `too-big-for-queue` (dueño,
+    // 2026-12-05: la terminal no podía mandarle al teléfono más de 8 MB estando los dos en línea).
     const m = this._measure(payload)
     const queueMax = m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS
     if (m.len > queueMax) {
-      throw errorWithCode(`sendSealed: ${m.len} ${m.bin ? 'bytes' : 'chars'} is more than can wait in the proxy (${queueMax}); send it by token while both ends are connected`, 'too-big-for-queue')
+      const tokens = await Promise.all(list.map((pk) => this.locate(pk, { app: opts.app })))
+      const missing = list.filter((_, i) => !tokens[i])
+      if (missing.length) {
+        throw errorWithCode(`sendSealed: ${m.len} ${m.bin ? 'bytes' : 'chars'} is more than can wait in the proxy (${queueMax}), and ${missing.length === list.length ? 'the peer is' : `${missing.length} of the peers are`} not connected to take it live`, 'too-big-for-queue')
+      }
+      for (let i = 0; i < list.length; i++) {
+        await this.sendSealedTo(/** @type {string} */ (tokens[i]), payload, { peerPubkey: list[i], peerEncPub, pilar })
+      }
+      return
     }
     // Por pubkey todo va por el proxio: si no admite bytes, se dice antes de mandar nada. Y
     // si alguno de los destinatarios dijo que no los entiende, tampoco.
@@ -1188,6 +1200,31 @@ export class WebSocketProxyClient {
   }
 
   /**
+   * DÓNDE ESTÁ AHORA esta identidad: el token de una conexión suya que esté en línea, o `null`.
+   * La saluda POR PUBKEY y sin cola (`ephemeral`: si no está conectada, no hay nada que
+   * guardarle), y quien la recibe contesta su saludo desde su token (`_onHello`), aunque ya nos
+   * hubiera saludado antes (`ask`; lo entienden proxy-client ≥ 0.50.0 y dotrino-native ≥ 0.52.3:
+   * uno anterior que ya saludó no contesta, y entonces esto da `null`). Con `app`,
+   * solo la conexión de esa app. Es lo que deja mandar por token —en vivo, sin el tope de la
+   * cola— a quien solo se conoce por su llave.
+   * @param {string} pubkey
+   * @param {{ app?: string, timeoutMs?: number }} [opts]
+   * @returns {Promise<string | null>}
+   */
+  async locate (pubkey, { app, timeoutMs = 6000 } = {}) {
+    if (!this.myPublickey) {
+      throw errorWithCode('locate: identify first — a greeting with no identity says nothing', 'not-identified')
+    }
+    return new Promise(/** @param {(t: string | null) => void} resolve */ (resolve) => {
+      /** @param {string | null} t */
+      const done = (t) => { off(); clearTimeout(timer); resolve(t) }
+      const off = this.on('peer_identity', (/** @type {string} */ t, /** @type {string} */ pk) => { if (samePubkey(pk, pubkey)) done(t) })
+      const timer = setTimeout(() => done(null), timeoutMs)
+      this._sendByPubkeyRaw([pubkey], { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, ask: true }, { ephemeral: true, app })
+    })
+  }
+
+  /**
    * De quién es este token, si alguien lo ha dicho. `null` es «todavía no lo sé».
    * @param {string} token
    * @returns {string | null}
@@ -1274,8 +1311,10 @@ export class WebSocketProxyClient {
     const speaks = new Set(Array.isArray(msg.speaks) ? msg.speaks.filter((/** @type {unknown} */ x) => typeof x === 'string').slice(0, 32) : [])
     this._tokenSpeaks.set(from, speaks)
     this._pubkeySpeaks.set(msg.publickey, speaks)
-    // Contestar UNA vez: el saludo queda simétrico sin rebotar para siempre.
-    if (!this._helloSent.has(from) && this.myPublickey) this.helloTo(from)
+    // Contestar UNA vez: el saludo queda simétrico sin rebotar para siempre. Salvo que lo pida
+    // (`ask`, de `locate`): quien busca dónde estoy necesita la respuesta aunque ya lo hubiera
+    // saludado. La respuesta va sin `ask`, así que tampoco rebota.
+    if ((!this._helloSent.has(from) || msg.ask === true) && this.myPublickey) this.helloTo(from)
     this._emit('peer_identity', from, msg.publickey)
   }
 

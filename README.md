@@ -103,9 +103,13 @@ Reglas del dueño (2026-10-15):
 - Por el proxio en vivo, como mucho 25 MB: cada parte cruza el VPS dos veces. Más que eso
   lanza `too-big-for-relay` y pide el canal directo para el siguiente intento. Si el canal
   directo se cae a mitad de uno así, para con `direct-lost`.
-- **Lo que pasa de 8 MB no se deja esperando en el proxio.** Por pubkey lanza
-  `too-big-for-queue` sin mandar nada; por token, si el otro se desconecta a mitad de uno
-  así, no se manda el resto a la cola y se emite `error` con ese `code`.
+- **Lo que pasa de 8 MB no se deja esperando en el proxio.** Por pubkey (`sendSealed`, 0.50.0+)
+  busca a cada destinatario conectado con `locate(pubkey, { app })` —un saludo por pubkey sin
+  cola, que se contesta desde el token— y se lo manda por ese token, en vivo. Si alguno no está
+  conectado no sale a ninguno y lanza `too-big-for-queue`. Por token, si el otro se desconecta
+  a mitad de uno así, no se manda el resto a la cola y se emite `error` con ese `code`.
+  El saludo de `locate` lleva `ask: true` para que conteste aunque ya hubiera saludado; lo
+  entienden proxy-client ≥ 0.50.0 y dotrino-native ≥ 0.52.3.
 
 `routeTo(token)` dice el camino de ahora (`direct`, `turn`, `webrtc`, `proxy` u `offline`;
 `socket` queda reservado para la otra punta en la misma máquina) para que la app enseñe el tope

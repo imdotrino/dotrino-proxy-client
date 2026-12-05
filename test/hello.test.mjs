@@ -118,3 +118,21 @@ test('whoIs saluda y devuelve la pubkey que contesta; sin respuesta, null', asyn
   assert.equal(await c.whoIs('OTRO'), 'PK-OTRO', 'lo ya sabido no vuelve a preguntar')
   assert.equal(await c.whoIs('NADIE', 1000), null)
 })
+
+
+test('un saludo con ask se contesta aunque ya se hubiera saludado (locate), y la respuesta no rebota', async () => {
+  const b = new WebSocketProxyClient({ url: 'wss://x', enableWebRTC: false })
+  b.sent = []
+  b._sendRaw = (f) => { b.sent.push(f) }
+  b.ws = { readyState: 1 }
+  b.token = 'B'
+  b.myPublickey = 'PK-B'
+  const hello = (extra) => b._handleFrame(JSON.stringify({ type: 'message', from: 'A', message: JSON.stringify({ t: '__cc_hello__', publickey: 'PK-A', ...extra }) }))
+  hello({})
+  assert.equal(b.sent.length, 1, 'contesta el primero')
+  hello({})
+  assert.equal(b.sent.length, 1, 'el segundo no')
+  hello({ ask: true })
+  assert.equal(b.sent.length, 2, 'con ask, sí')
+  assert.equal(JSON.parse(b.sent[1].message).ask, undefined, 'la respuesta no pide otra')
+})

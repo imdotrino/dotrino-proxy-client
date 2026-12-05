@@ -136,10 +136,12 @@ test('by pubkey: the queue cap is measured in file bytes (8 MB), not base64', as
   assert.deepEqual(received[0].payload.file.data, data)
 
   a.sent = []
+  // Más que eso no puede esperar: busca al aparato conectado (un saludo) y, si no contesta, no sale.
+  a.locate = (pk, o) => Object.getPrototypeOf(a).locate.call(a, pk, { ...o, timeoutMs: 300 })
   await assert.rejects(
     a.sendSealed(['PK-B'], { file: { data: new Uint8Array(QUEUE_MAX_BYTES + 1) } }, { peerEncPub: keyB.encPub }),
     (e) => e.code === 'too-big-for-queue')
-  assert.equal(a.sent.length, 0)
+  assert.deepEqual(a.sent.map((f) => JSON.parse(f.message).t), ['__cc_hello__'], 'solo el saludo')
 })
 
 test('a proxy without binary frames is reported before anything is sent', async () => {
