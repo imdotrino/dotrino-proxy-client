@@ -165,13 +165,18 @@ No hay repliegue al proxio.
    pilares nuevos: messenger (traduce `needs-direct-or-config`), terminal, escritorio remoto, eco,
    gridgame, chess, cuarenta, padel, chat, temp, critters, diamonds, mundial, trueque, home,
    perfil, gastos e ia; y las nativas de terminal (Android e iOS), escritorio remoto y grabador
-   (Android). **Falta:** lo que corre en Node (vaultd, content, sealers, social-bot, bots,
-   agentes) no tiene de dónde sacar el transporte del perfil: la bóveda en Node necesita su propia
-   fuente desde su cajón. Siguen en proxy-client < 0.53, mandan partes por el proxio, y el proxio no
-   puede verlas (van selladas). También la extensión de contraseñas (copia vieja) y las apps
+   (Android). **Node (2026-12-06):** remote-agent 0.45.0 saca el transporte del cajón con la
+   llave de cifrado del enlace (`src/transport.js`) y se lo da a su conexión; `identityFromLink`
+   expone `transport`. Subidos: terminal-agent 0.59.0, remote-desktop-agent 0.11.0, ia-agent 0.10.0,
+   expenses-agent 0.3.0, content 0.8.0, sealers 0.12.0 (sin transporte: mensajes pequeños) y
+   social-bot 0.5.0. Cada máquina necesita el permiso `transport`. **Falta vaultd**: su llave de
+   comunicación no tiene `encPub` en el acta a propósito (no se le envuelven cajones), así que la
+   bóveda cerrada no puede abrir su propio cajón `transport`; pide una decisión del dueño. Sigue en
+   proxy-client 0.47 mandando partes por el proxio, que no las ve. Tampoco bots (proxy-client
+   0.36). También la extensión de contraseñas (copia vieja) y las apps
    nativas que no pedían TURN (messenger, notas, padel, contraseñas, songbook), que lo ganan al
-   subir su submódulo y llamar `setTransport`/`enableTurn(profile)`. Sin apartado «Transporte» en
-   la consola todavía.
+   subir su submódulo y llamar `setTransport`/`enableTurn(profile)`. La pestaña «Transporte» está en la TUI y la
+   ventana de la bóveda (vaultd 0.201.0); falta en la consola web.
 5. **Roadmap — hecha (2026-12-06):** proxy 1.12.0 con `protocol: 3` y las fichas al día
    (`@dotrino/roadmap` 0.4.98). En `broken`: identity 0.142.0, 0.142.1 y 0.143.0, que importaban
    `@dotrino/vault` por su nombre en lo que las apps empaquetan. Las proxy-client que mandan partes
