@@ -15,6 +15,7 @@ export { PART_TAG, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_M
 export { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 export { logStats, formatStats, netReport, splitPeers } from './stats-log.js'
 export { encodeContact, decodeContact, KIND_PAIR, KIND_CONTACT } from './ble/wire.js'
+export { TRANSPORT_DRAWER, TURN_TTL_S, transportStatus, turnProvider, iceServersFrom, mailboxConfig, mailboxUrlsFrom } from './profileTransport.js'
 
 import { WebSocketProxyClient } from './client.js'
 

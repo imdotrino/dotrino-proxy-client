@@ -542,3 +542,15 @@ export const KIND_CONTACT: 'contact'
 
 /** Something announced nearby, and by which medium it was seen. */
 export interface NearbyBeacon { kind: string; data: string; via: 'bluetooth' | 'lan' }
+
+// ── Transporte del perfil (cajón `transport`, docs/transporte-del-perfil.md) ──
+
+export type TransportVars = Record<string, string>
+export interface ProfileIceServer { urls: string | string[]; username?: string; credential?: string }
+export const TRANSPORT_DRAWER: 'transport'
+export const TURN_TTL_S: number
+export function transportStatus(vars: TransportVars | null | undefined): { turn: boolean; mailbox: boolean }
+export function turnProvider(vars: TransportVars | null | undefined): 'cloudflare' | 'coturn' | null
+export function iceServersFrom(vars: TransportVars, opts?: { who?: string; ttl?: number; now?: number; fetchImpl?: typeof fetch }): Promise<{ iceServers: ProfileIceServer[]; expires: number }>
+export function mailboxConfig(vars: TransportVars | null | undefined): { bucket: string; keyId: string; secret: string; region: string; endpoint: string; ttlH: number } | null
+export function mailboxUrlsFrom(vars: TransportVars, opts?: { now?: number; key?: string }): Promise<{ put: string; get: string; key: string; expires: number }>
