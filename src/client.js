@@ -124,7 +124,7 @@ export class WebSocketProxyClient {
      * él no hay TURN (no hay TURN público) y lo grande solo sale por canal directo.
      * @type {import('./index.js').ProfileTransport | null}
      */
-    this._transport = options.transport || null
+    this._transport = options.transport || options.sealing?.transport || null
     /** Para las pruebas: el `fetch` del buzón. */
     this._fetch = options.fetch || undefined
 
@@ -578,6 +578,9 @@ export class WebSocketProxyClient {
     // sin enterarse — la garantía perdida en silencio, que es la peor forma de
     // perderla.
     if (options.sealing) this.sealing = options.sealing
+    // El transporte del perfil: el que se pasa, o el que trae el sellado de la identidad.
+    if (options.transport) this.setTransport(options.transport)
+    else if (options.sealing?.transport && !this._transport) this.setTransport(options.sealing.transport)
     if (options.myEncPrivateKey) this.myEncPrivateKey = options.myEncPrivateKey
     if (options.myEncPub) this.myEncPub = options.myEncPub
     if (typeof options.encPubResolver === 'function') this.encPubResolver = options.encPubResolver

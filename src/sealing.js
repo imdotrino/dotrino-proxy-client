@@ -138,7 +138,7 @@ export function isSealed (msg) {
  *
  * @param {any} identity cualquiera de los dos dialectos
  * @param {{ app?: string }} [opts]
- * @returns {Required<import('./index.js').SealingBridge>}
+ * @returns {Required<Omit<import('./index.js').SealingBridge, 'transport'>> & Pick<import('./index.js').SealingBridge, 'transport'>}
  */
 export function identitySealing (identity, { app = 'dotrino' } = {}) {
   // El dialecto se decide UNA vez, por lo que el objeto expone, y no por el resultado de
@@ -196,6 +196,10 @@ export function identitySealing (identity, { app = 'dotrino' } = {}) {
     senderOf: (env) => (typeof env?.from === 'string' ? env.from : null),
     /** @param {any} m */
     isSealed: (m) => !!m && m.app === app && !!m.sealed,
+    // EL TRANSPORTE DEL PERFIL viaja con la identidad (identity ≥ 0.143.0): el cliente lo toma de
+    // aquí si nadie le pasa otro, y la app que sella con su identidad tiene TURN y buzón sin
+    // escribir nada más (CLAUDE.md: ningún servicio elige su transporte).
+    ...(identity.transport ? { transport: identity.transport } : {}),
   }
 }
 

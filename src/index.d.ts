@@ -97,6 +97,8 @@ export interface SealingBridge {
   isSealed (message: any): boolean
   /** The encryption key of whoever sealed it; delivered as `meta.senderEncPub`. */
   senderOf? (envelope: any): string | null
+  /** The profile transport of the identity (identity ≥ 0.143.0); the client uses it when none is given. */
+  transport?: ProfileTransport
 }
 
 /** The signed statement that binds an encryption key to an identity. */

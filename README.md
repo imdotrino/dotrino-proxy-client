@@ -126,6 +126,10 @@ const client = new WebSocketProxyClient({
 })
 ```
 
+Con `@dotrino/identity` ≥ 0.143.0 basta `transport: identity.transport`. Y si la app ya sella con
+la identidad (`sealing: identitySealing(identity)`, proxy-client ≥ 0.54.0), no hace falta nada: el
+transporte viaja con el sellado. Lo que se pasa a mano gana.
+
 `routeTo(token)` dice el camino de ahora (`direct`, `turn`, `webrtc`, `proxy` u `offline`;
 `socket` queda reservado para la otra punta en la misma máquina) para que la app enseñe el tope
 antes de que el usuario intente algo que no cabe. Los eventos `webrtc_open` y `webrtc_close`

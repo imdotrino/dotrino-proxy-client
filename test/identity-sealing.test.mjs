@@ -117,3 +117,21 @@ test('senderOf dice quién selló: la llave de cifrado de quien armó el sobre',
   assert.equal(sealed.senderOf(envelope), alice.encPub)
   assert.equal(sealed.senderOf({}), null)
 })
+
+test('el sellado lleva el transporte del perfil de la identidad, y el cliente lo toma', async () => {
+  const { WebSocketProxyClient } = await import('../src/client.js')
+  const v = await fakeVault()
+  const transport = { ice: async () => ({ iceServers: [], expires: 0 }), mailbox: async () => ({ put: '', get: '', key: '', expires: 0 }) }
+  const sealing = identitySealing({ ...iframeDialect(v), transport })
+  assert.equal(sealing.transport, transport)
+  const a = new WebSocketProxyClient({ enableWebRTC: false, autoReconnect: false, sealing })
+  assert.equal(a._transport, transport, 'en el constructor')
+  const b = new WebSocketProxyClient({ enableWebRTC: false, autoReconnect: false })
+  b.updateConfig({ sealing })
+  assert.equal(b._transport, transport, 'al pedir el singleton con el sellado')
+  const other = { ice: transport.ice, mailbox: transport.mailbox }
+  const c = new WebSocketProxyClient({ enableWebRTC: false, autoReconnect: false, transport: other, sealing })
+  assert.equal(c._transport, other, 'el que se pasa a mano gana')
+  // Una identidad sin transporte (anterior a 0.143.0) no inventa uno.
+  assert.equal('transport' in identitySealing(iframeDialect(v)), false)
+})
