@@ -1,7 +1,7 @@
 # El transporte remoto sale del perfil: TURN y buzón en un cajón de la bóveda
 
-> Decidido por el dueño el 2026-12-06. Estado: **fase 1 hecha** (bóveda, permiso, identity);
-> fases 2 a 5 sin hacer. Las fases están al final.
+> Decidido por el dueño el 2026-12-06. Estado: **fases 1 y 2 hechas** (bóveda, permiso,
+> identity, `proxy-client` y `dotrino-native`); fases 3 a 5 sin hacer. Las fases están al final.
 
 ## 1. Qué cambia
 
@@ -79,7 +79,8 @@ de transporte se les hace sus sobres y listo»*.
 - Errores con `code`: `not-paired`, `no-transport-permission`, `no-turn`, `no-mailbox`,
   `transport-incomplete`, `turn-provider-error`.
 - Las credenciales y URLs se calculan con `profileTransport.js` de este paquete (funciones puras,
-  URLs SigV4 comprobadas contra botocore). Kotlin y Swift harán lo mismo en `dotrino-native`.
+  URLs SigV4 comprobadas contra botocore). Kotlin y Swift hacen lo mismo en `dotrino-native`
+  (`ProfileTransport`, `VaultClient.transportVars`, mismos vectores).
 - **Bóveda apagada:** el aparato guarda el cajón abierto en memoria 5 min. Pasado eso, sin bóveda
   (ni réplica) no hay TURN ni buzón: lo pequeño sigue por el proxio y lo grande falla con §5.
 - **Lo paga el usuario:** el ancho de banda del TURN y el del buzón van a su cuenta de Cloudflare,
@@ -147,8 +148,11 @@ No hay repliegue al proxio.
    0.142.0) y `profileTransport.js` (proxy-client 0.52.0). Smoke: `dotrino-test`
    `smoke:profile-transport`. Falta: la extensión con el núcleo nuevo, y un apartado propio
    «Transporte» en la consola (hoy el cajón se edita como cualquier otro).
-2. **`proxy-client`:** fuente de TURN desde la bóveda, corte de 768 KB, buzón transparente,
-   error de §5. Lo mismo en `dotrino-native`.
+2. **`proxy-client` y `dotrino-native` — hecha (2026-12-06):** fuente de TURN desde la bóveda,
+   corte de 768 KB, buzón transparente y error de §5 (proxy-client 0.53.0, dotrino-native 0.56.0).
+   Probado: vectores compartidos y, en nativo, e2e contra proxio y bóveda reales
+   (`dotrino-native/test-vectors/e2e-transport.mjs`) en Kotlin y Swift. Lo que no hay en nativo:
+   `sendSealed` por pubkey no busca el token del otro para ir directo (va al buzón o falla).
 3. **Proxio:** quitar el TURN público y aplicar el corte en el servidor. Mover la llave de
    Cloudflare al cajón `transport` de Dotrino.
 4. **Apps:** pasar `identity.transport`, traducir el error y enlazar al apartado Transporte.
