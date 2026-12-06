@@ -12,6 +12,13 @@ export interface WebSocketProxyClientOptions {
   enableWebRTC?: boolean
   /** Override ICE servers (STUN-only by default). */
   iceServers?: RTCIceServer[]
+  /**
+   * The profile's transport: where the TURN and the mailbox come from (there is no public TURN).
+   * In the browser, `{ ice: () => identity.vaultTransport('ice'), mailbox: () => identity.vaultTransport('mailbox') }`.
+   */
+  transport?: ProfileTransport | null
+  /** For tests: the `fetch` the mailbox uses. */
+  fetch?: typeof fetch
   /** Refuse to send OR accept directed messages in the clear (`send` and `sendByPubkey`). */
   requireSealed?: boolean
   /** My encryption private key, to open what is sealed to me (headless devices). */
@@ -170,21 +177,17 @@ export interface EnablePushOptions {
   swScope?: string
 }
 
-export interface TurnCredentialsOptions {
-  /** Pubkey JWK string del vault (la misma usada en identify). */
-  publicKey: string
-  /** Firma del vault (id.signData). */
-  sign: SignFn
+/** The profile's transport (docs/transporte-del-perfil.md). Each may throw with `code`. */
+export interface ProfileTransport {
+  /** Short TURN credentials (`expires`: epoch ms). */
+  ice?: () => Promise<{ iceServers: RTCIceServer[]; expires: number }>
+  /** Two signed URLs for one new object in the profile's bucket. */
+  mailbox?: () => Promise<{ put: string; get: string; key?: string; expires: number }>
 }
 
-export interface TurnCredentials {
-  /** false si el proxy no tiene TURN (Cloudflare) configurado. */
-  enabled: boolean
-  /** ICE servers con credenciales temporales (usuario/clave con TTL). */
-  iceServers: RTCIceServer[] | null
-  /** Epoch ms en que expiran las credenciales. */
-  expiresAt: number | null
-}
+/** What goes through the proxy when a message rides the mailbox. */
+export interface MailboxNotice { t: '__dotrino_mailbox'; get: string; sha256: string; size: number; k: 'bin' | 'json'; expires: number }
+export const MAILBOX_TAG: '__dotrino_mailbox'
 
 export interface DisablePushOptions {
   publicKey: string
@@ -244,7 +247,7 @@ export interface TransportStats {
   webrtc: boolean
   /** Bluetooth on and its adapter running. */
   bluetooth: boolean
-  /** El relevo TURN: null si nunca se pidió; si no, activo o por qué no (`turn-daily-cap`, `turn-quota`, `turn-usage-unknown`, `turn-disabled`). */
+  /** El relevo TURN: null si nunca se pidió; si no, activo o por qué no (the `code` of the profile transport: `no-turn`, `no-transport-permission`, `not-paired`…). */
   turn: { active: boolean; code: string | null; retryAt?: number | null; expiresAt?: number | null } | null
   since: number
   /** El WebSocket del proxio entero: frames y bytes, incluido lo que no va a ninguna conexión. */
@@ -403,10 +406,8 @@ export class WebSocketProxyClient {
    * con `sign`. Es la forma normal — el sobre a mano estaba copiado en doce repos.
    */
   identifyAs (args: { publickey: string; sign: (data: any) => Promise<any>; cert?: any; acta?: any }): Promise<{ publickey: string; queued_delivered: number }>
-  /** Pedir credenciales TURN temporales al proxy (requiere identify previo en esta conexión). */
-  getTurnCredentials (opts: TurnCredentialsOptions): Promise<TurnCredentials>
-  /** Activar TURN en WebRTC: inyecta las credenciales temporales y las renueva sola. */
-  enableTurn (opts: TurnCredentialsOptions): Promise<boolean>
+  /** The profile's transport, when it arrives after the client (asks for TURN right away if identified). */
+  setTransport (transport: ProfileTransport | null): void
   /** Consultar la config de Web Push del proxy. */
   getPushConfig (): Promise<PushConfig>
   /** Activar Web Push: registra el SW, crea la subscription y la registra (firmada) en el proxy. */

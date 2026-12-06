@@ -7,15 +7,11 @@
  * cabía en la trama no salía. Ahora el pilar parte el mensaje y la otra punta lo rearma:
  * la app manda y recibe un objeto entero, como siempre.
  *
- * La regla del dueño (2026-10-15), que es lo que decide los topes:
- *   - por el canal directo (WebRTC, también por TURN) NO HAY TOPE;
- *   - por el proxio EN VIVO (los dos conectados, sin canal directo), como mucho 25 MB de
- *     archivo: cada parte cruza el VPS dos veces, y uno de 25 MB ya son ~90 MB de tráfico.
- *     Más que eso lanza `too-big-for-relay`, y sale cuando haya canal directo;
- *   - lo que se queda ESPERANDO en el proxio (por pubkey, el otro desconectado) es como
- *     mucho 8 MB de archivo: una foto de teléfono pesa 2-5 MB, y con 1 MB (lo primero que se
- *     pensó) casi ninguna habría podido esperar. Lo que pasa de ahí no se deja en el proxio:
- *     se lanza `too-big-for-queue`.
+ * La regla (dueño, 2026-12-06, docs/transporte-del-perfil.md): **por el proxio va como mucho UNA
+ * parte** (768 KB de bytes, 512 K caracteres de JSON), en vivo o esperando en la cola. Lo que pasa
+ * de ahí sale por el canal directo (WebRTC, también por el TURN del perfil, o Bluetooth), que no
+ * tiene tope, o por el buzón del perfil (mailbox.js). Si no hay ninguno, `needs-direct-or-config`.
+ * (Antes, 2026-10-15: 25 MB en vivo y 8 MB en la cola, por el proxio.)
  *
  * Cada parte va SELLADA por su cuenta (el pilar sella cada una como cualquier mensaje), así
  * que el proxio no ve ni el contenido ni cuántas partes son de qué. El rearmado agrupa por la
@@ -32,20 +28,11 @@ export const DIRECT_PART_CHARS = 40 * 1024
 /** Parte por el proxio: sellada (×1,37) cabe holgada en la trama de 1 MB. */
 export const PROXY_PART_CHARS = 512 * 1024
 /**
- * Lo más que se deja esperando en el proxio. Se mide sobre el JSON del mensaje: 8 MB de
- * archivo en base64 ocupan ~10,7 MB, y se deja margen para lo que va alrededor.
+ * Lo más que pasa por el proxio, en vivo y en la cola: una parte (ver arriba). Se mantienen los
+ * nombres porque las apps los enseñan («hasta X por el proxio»).
  */
-export const QUEUE_MAX_CHARS = 11 * 1024 * 1024
-/** Lo más que pasa por el proxio EN VIVO: 25 MB de archivo son ~33,4 MB en base64. */
-export const RELAY_MAX_CHARS = 34 * 1024 * 1024
-
-/**
- * LOS MISMOS TOPES PARA UN MENSAJE CON BYTES (0.35.0), medidos sobre su paquete (binpack.js),
- * que ocupa lo que el archivo más unos pocos bytes: 8 MB y 25 MB de archivo, con 64 KB de
- * margen para el texto que va alrededor (nombre, tipo, pie de foto).
- */
-export const QUEUE_MAX_BYTES = 8 * 1024 * 1024 + 64 * 1024
-export const RELAY_MAX_BYTES = 25 * 1024 * 1024 + 64 * 1024
+export const QUEUE_MAX_CHARS = PROXY_PART_CHARS
+export const RELAY_MAX_CHARS = PROXY_PART_CHARS
 /**
  * Parte binaria por el canal directo: bajo los 64 KiB de libwebrtc, con sitio para el sobre
  * de la llave, que la bóveda envuelve para cada aparato del destinatario.
@@ -53,6 +40,8 @@ export const RELAY_MAX_BYTES = 25 * 1024 * 1024 + 64 * 1024
 export const DIRECT_PART_BYTES = 48 * 1024
 /** Parte binaria por el proxio: cabe en su trama de 1 MB con la cabecera y el sobre. */
 export const PROXY_PART_BYTES = 768 * 1024
+export const QUEUE_MAX_BYTES = PROXY_PART_BYTES
+export const RELAY_MAX_BYTES = PROXY_PART_BYTES
 
 /** Rearmado: lo que se acepta guardar a medias, y cuánto se espera a la parte siguiente. */
 const RECV_MAX_CHARS = 512 * 1024 * 1024

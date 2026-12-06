@@ -87,29 +87,44 @@ emitir `message` (con `meta.parts`). La app no trocea nada ni sabe por dónde fu
 (`helloTo`; `client.speaks(token, 'parts')`). A quien no lo dijo —no ha saludado, o es de antes:
 las apps nativas todavía no rearman— le llega entero, como siempre. Mientras salen las partes de
 uno grande, lo que se manda detrás al mismo token espera su turno: llega en el orden en que se
-mandó. Un fallo (`too-big-for-relay`, `direct-lost`) sale por el evento `error` con su `code`,
+mandó. Un fallo (`needs-direct-or-config`, `direct-lost`) sale por el evento `error` con su `code`,
 porque `send` no devuelve nada que esperar. Y lo que llega **en claro** en partes se rearma igual
 que lo sellado.
 
 | Camino | Parte | Tope del mensaje entero |
 |---|---|---|
-| por token, canal directo (WebRTC directo o por TURN) | 40 KB de JSON (libwebrtc rechaza > 64 KiB), esperando a que el búfer del canal baje | **sin tope** |
-| por token, proxio en vivo | 512 KB de JSON (cabe en la trama de 1 MB ya sellada) | **25 MB de archivo** (`RELAY_MAX_CHARS`, ~34 MB de JSON) |
-| por pubkey (se queda **esperando** en el proxio) | 512 KB | **8 MB de archivo** (`QUEUE_MAX_CHARS`, ~11 MB de JSON) |
+| por token, canal directo (WebRTC directo, por el TURN del perfil, o Bluetooth) | 40 KB de JSON (libwebrtc rechaza > 64 KiB), esperando a que el búfer del canal baje | **sin tope** |
+| por el proxio, en vivo o esperando en la cola | — | **una parte**: 768 KB de bytes (`PROXY_PART_BYTES`), 512 K caracteres de JSON (`PROXY_PART_CHARS`) |
+| por el **buzón del perfil** (asíncrono) | — | el mensaje entero, sellado, en el bucket del que envía |
 
-Reglas del dueño (2026-10-15):
+La regla (dueño, 2026-12-06, [`docs/transporte-del-perfil.md`](./docs/transporte-del-perfil.md)):
+**por el proxio va como mucho una parte.** Lo que pasa de ahí:
 
-- Por canal directo no hay tope.
-- Por el proxio en vivo, como mucho 25 MB: cada parte cruza el VPS dos veces. Más que eso
-  lanza `too-big-for-relay` y pide el canal directo para el siguiente intento. Si el canal
-  directo se cae a mitad de uno así, para con `direct-lost`.
-- **Lo que pasa de 8 MB no se deja esperando en el proxio.** Por pubkey (`sendSealed`, 0.50.0+)
-  busca a cada destinatario conectado con `locate(pubkey, { app })` —un saludo por pubkey sin
-  cola, que se contesta desde el token— y se lo manda por ese token, en vivo. Si alguno no está
-  conectado no sale a ninguno y lanza `too-big-for-queue`. Por token, si el otro se desconecta
-  a mitad de uno así, no se manda el resto a la cola y se emite `error` con ese `code`.
-  El saludo de `locate` lleva `ask: true` para que conteste aunque ya hubiera saludado; lo
-  entienden proxy-client ≥ 0.50.0 y dotrino-native ≥ 0.52.3.
+1. Si el otro está conectado, se abre el canal directo y se espera hasta 10 s (WebRTC, también por
+   el TURN del perfil, y Bluetooth). Lo pequeño nunca espera: solo lo que no tiene otro camino.
+2. Si no hay canal directo y el perfil tiene **buzón**, el mensaje entero va sellado al bucket con
+   una URL firmada, y por el proxio solo un aviso pequeño y sellado (`__dotrino_mailbox`, que
+   puede esperar en la cola). El destinatario lo baja, comprueba el sha256, y lo de dentro tiene
+   que venir sellado por la misma llave que el aviso. Llega con `meta.viaMailbox: true`.
+3. Si no hay ninguno, falla con `needs-direct-or-config`, y el mensaje dice que en la misma red
+   (WebRTC directo) sí funciona. Las apps lo traducen.
+
+Por pubkey (`sendSealed`) se resuelve el camino de **todos** los destinatarios antes de mandar
+nada (`locate(pubkey, { app })` busca al aparato conectado): si a uno no se le puede hacer llegar,
+no sale a ninguno. Si el canal directo se cae a mitad de uno grande, se para con `direct-lost`.
+
+El TURN y el buzón salen del **transporte del perfil** (opción `transport`, o `setTransport()`
+cuando la identidad llega después):
+
+```js
+const client = new WebSocketProxyClient({
+  url,
+  transport: {
+    ice: () => identity.vaultTransport('ice'),          // credenciales TURN de 10 min
+    mailbox: () => identity.vaultTransport('mailbox')   // dos URLs firmadas del bucket
+  }
+})
+```
 
 `routeTo(token)` dice el camino de ahora (`direct`, `turn`, `webrtc`, `proxy` u `offline`;
 `socket` queda reservado para la otra punta en la misma máquina) para que la app enseñe el tope
@@ -161,8 +176,8 @@ Cómo:
 - **La trama** (`encodeFrame`/`decodeFrame`): por el proxio, una trama binaria con la cabecera
   JSON de siempre y el cuerpo en crudo; por el canal directo, los bytes del sobre.
 - Las partes y los topes son los de arriba, medidos en **bytes del paquete**:
-  `QUEUE_MAX_BYTES` (8 MB de archivo), `RELAY_MAX_BYTES` (25 MB), partes de
-  `DIRECT_PART_BYTES` (48 KB) y `PROXY_PART_BYTES` (768 KB).
+  partes de `DIRECT_PART_BYTES` (48 KB) y `PROXY_PART_BYTES` (768 KB), que es también lo más
+  que pasa por el proxio (`QUEUE_MAX_BYTES` = `RELAY_MAX_BYTES` = `PROXY_PART_BYTES`).
 
 Lo que **no** lleva bytes sale en texto, igual que antes: las piezas que no saben de esto (las
 apps nativas, versiones anteriores) siguen hablando con todos para lo de siempre. Un mensaje
@@ -176,29 +191,18 @@ bytes: se lanza `peer-no-binary` antes de mandar nada, para que la app lo diga. 
 ha saludado no se sabe, y se manda. La idea del dueño es que **todo pase a binario con el
 tiempo**: esta lista es por donde se sabrá quién ya puede.
 
-## TURN temporal (0.7.0+)
+## TURN del perfil (0.53.0+)
 
-El proxy actúa como **administrador de credenciales TURN** (Cloudflare): la llave
-de Cloudflare vive solo en el servidor y a los clientes se les entregan
-credenciales **efímeras** (TTL corto, cuota por pubkey/hora), únicamente en
-conexiones **identificadas** con el vault. Así el relay TURN solo lo usan apps
-Dotrino y no sirve como relay abierto para tráfico ajeno.
+**No hay TURN público** (dueño, 2026-12-06). El TURN es del perfil: va en el cajón `transport` de
+su bóveda (Cloudflare o coturn) y lo usan los aparatos con el permiso `transport`. El cliente lo
+pide al transporte del perfil al identificarse (o al recibir `setTransport()`), lo pone junto a los
+STUN y lo renueva un minuto antes de que caduque. Afecta a las conexiones P2P **nuevas**.
 
-```js
-// 1) identify con el vault (igual que para la cola offline)
-await client.identify({ data, signature })
+Sin TURN (el perfil no lo tiene, el aparato no tiene el permiso, no está emparejado) se sigue sin
+relevo: se emite `turn_unavailable` con el `code` y `stats().turn` dice por qué. Eso no se arregla
+solo y no se reintenta; un fallo de otro tipo (la bóveda apagada, la red) se reintenta a los 5 min.
 
-// 2) activar TURN: pide credenciales, las inyecta como ICE servers y las renueva sola
-const activo = await client.enableTurn({ publicKey, sign })   // false si el proxy no tiene TURN
-
-// O manual, si quieres armar tu propio RTCPeerConnection:
-const { enabled, iceServers, expiresAt } = await client.getTurnCredentials({ publicKey, sign })
-```
-
-Notas:
-- `enableTurn()` afecta a las conexiones P2P **nuevas**; los peers ya negociados conservan su configuración.
-- Si el proxy responde `enabled: false` (sin TURN configurado), todo sigue STUN-only con fallback al proxy: no hay que hacer nada.
-- El proxy exige `identify` previo en la misma conexión: tras una reconexión, vuelve a llamar a `identify` antes de que toque renovar.
+`enableTurn()` y `getTurnCredentials()` (el TURN que daba el proxio) **ya no existen**.
 
 ## Bluetooth (0.41.0+)
 

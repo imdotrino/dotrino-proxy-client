@@ -7,6 +7,7 @@ import { setSealingPrimitives, makeEncKeypair, identitySealing } from '../src/se
 import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from '../src/binpack.js'
 import { QUEUE_MAX_BYTES, PROXY_PART_BYTES, DIRECT_PART_BYTES } from '../src/parts.js'
 import { WebRTCManager } from '../src/webrtc.js'
+import { postToMailbox } from '../src/mailbox.js'
 import { fakeVault } from './_fake-vault.mjs'
 
 setSealingPrimitives(await import('@dotrino/identity/content'))
@@ -54,6 +55,28 @@ async function pairOfClients ({ caps = ['binary'], sealingA = null, sealingB = n
     await new Promise((r) => setTimeout(r, 50))
   }
   return { a, b, keyB, received, errors, deliver }
+}
+
+/** Por el proxio va como mucho una parte (dueño, 2026-12-06): lo grande va por el canal directo. */
+function withDirect (a) {
+  const d = { sendDirect: async (t, wire) => { a.sent.push({ to: [t], message: wire, direct: true }); return true } }
+  a._directFor = () => d
+  a._tryDirect = (t, wire) => { a.sent.push({ to: [t], message: wire, direct: true }); return true }
+}
+
+/** Un buzón de mentira (el bucket es un Map) que comparten los clientes. */
+function fakeBucket () {
+  const bucket = new Map()
+  let n = 0
+  return {
+    bucket,
+    mailbox: async () => { const u = `https://box.example/dotrino/${++n}`; return { put: u, get: u, expires: Date.now() + 3600e3 } },
+    fetchImpl: async (url, opts = {}) => {
+      if (opts.method === 'PUT') { bucket.set(url, new Uint8Array(opts.body)); return { ok: true, status: 200 } }
+      const b = bucket.get(url)
+      return b ? { ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) } : { ok: false, status: 404 }
+    }
+  }
 }
 
 test('pack/unpack: bytes come back as bytes at any depth, a Buffer too', () => {
@@ -107,41 +130,62 @@ test('a file goes in ONE sealed binary frame of its own size and arrives as byte
   assert.equal(received[0].meta.sealed, true)
 })
 
-test('a big one goes in binary parts that fit the frame, and arrives whole out of order', async () => {
+test('a big one goes in binary parts over the direct channel, and arrives whole out of order', async () => {
   const { a, keyB, received, errors, deliver } = await pairOfClients()
-  const data = fileBytes(PROXY_PART_BYTES * 3 + 1234)
+  withDirect(a)
+  const data = fileBytes(PROXY_PART_BYTES + 1234)
   await a.sendSealedTo('B', { type: 'DM', file: { data } }, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
-  assert.equal(a.sent.length, 4)
+  const n = Math.ceil((data.byteLength + 100) / DIRECT_PART_BYTES)
+  assert.ok(Math.abs(a.sent.length - n) <= 1, `${a.sent.length} parts`)
   let total = 0
   for (const f of a.sent) {
-    assert.ok(f.message instanceof Uint8Array)
-    const frame = encodeFrame({ to: f.to, id: f.id }, f.message)
-    assert.ok(frame.byteLength < 1024 * 1024, 'fits the 1 MB proxy frame')
-    total += frame.byteLength
+    assert.ok(f.direct && f.message instanceof Uint8Array)
+    assert.ok(f.message.byteLength < 64 * 1024, 'fits the direct channel')
+    total += f.message.byteLength
   }
-  assert.ok(total / data.byteLength < 1.01, `${(total / data.byteLength).toFixed(3)}x the file on the wire`)
+  assert.ok(total / data.byteLength < 1.05, `${(total / data.byteLength).toFixed(3)}x the file on the wire`)
   await deliver([...a.sent].reverse())
   assert.deepEqual(errors, [])
   assert.equal(received.length, 1)
   assert.deepEqual(received[0].payload.file.data, data)
-  assert.equal(received[0].meta.parts, 4)
+  assert.equal(received[0].meta.parts, a.sent.length)
 })
 
-test('by pubkey: the queue cap is measured in file bytes (8 MB), not base64', async () => {
+test('by pubkey: up to one part (768 KB of file) waits in the queue; more does not go through the proxy', async () => {
   const { a, keyB, received, deliver } = await pairOfClients()
-  const data = fileBytes(2 * 1024 * 1024)
+  const data = fileBytes(PROXY_PART_BYTES - 64 * 1024)
   await a.sendSealed(['PK-B'], { type: 'DM', file: { data } }, { peerEncPub: keyB.encPub })
-  for (const f of a.sent) assert.deepEqual(f.to_publickey, ['PK-B'])
+  assert.equal(a.sent.length, 1)
+  assert.deepEqual(a.sent[0].to_publickey, ['PK-B'])
   await deliver(a.sent)
   assert.deepEqual(received[0].payload.file.data, data)
 
   a.sent = []
-  // Más que eso no puede esperar: busca al aparato conectado (un saludo) y, si no contesta, no sale.
+  // Más que eso: busca al aparato conectado (un saludo) y, sin canal directo ni buzón, no sale.
   a.locate = (pk, o) => Object.getPrototypeOf(a).locate.call(a, pk, { ...o, timeoutMs: 300 })
   await assert.rejects(
     a.sendSealed(['PK-B'], { file: { data: new Uint8Array(QUEUE_MAX_BYTES + 1) } }, { peerEncPub: keyB.encPub }),
-    (e) => e.code === 'too-big-for-queue')
+    (e) => e.code === 'needs-direct-or-config')
   assert.deepEqual(a.sent.map((f) => JSON.parse(f.message).t), ['__cc_hello__'], 'solo el saludo')
+})
+
+test('by the mailbox, a file arrives as bytes: one object in the bucket, one small notice by pubkey', async () => {
+  const { a, b, keyB, received, errors, deliver } = await pairOfClients()
+  const box = fakeBucket()
+  a.setTransport({ mailbox: box.mailbox })
+  a._fetch = box.fetchImpl
+  b._fetch = box.fetchImpl
+  a.locate = async () => null
+  const data = fileBytes(PROXY_PART_BYTES * 2)
+  await a.sendSealed(['PK-B'], { type: 'DM', file: { data } }, { peerEncPub: keyB.encPub })
+  assert.equal(box.bucket.size, 1)
+  const [blob] = box.bucket.values()
+  assert.ok(blob.byteLength < data.byteLength * 1.01, 'the bucket gets the sealed bytes, not base64')
+  assert.equal(a.sent.length, 1)
+  await deliver(a.sent)
+  assert.deepEqual(errors, [])
+  assert.deepEqual(received[0].payload.file.data, data)
+  assert.equal(received[0].meta.viaMailbox, true)
 })
 
 test('a proxy without binary frames is reported before anything is sent', async () => {
@@ -171,14 +215,48 @@ test('with the browser vault: only the message key goes through it, once per mes
     decrypt: async (from, _t, s) => { openCount++; return { plaintext: await vaultB.open(from, s) } }
   }
   const { a, received, errors, deliver } = await pairOfClients({ sealingA: identitySealing(ia), sealingB: identitySealing(ib) })
-  const data = fileBytes(PROXY_PART_BYTES * 2 + 10)
+  withDirect(a)
+  const data = fileBytes(PROXY_PART_BYTES + 10)
   await a.sendSealedTo('B', { file: { data } }, { peerPubkey: 'PK-B', peerEncPub: vaultB.encPub })
-  assert.equal(a.sent.length, 3)
+  assert.ok(a.sent.length > 1)
   assert.equal(sealCount, 1)
   await deliver(a.sent)
   assert.deepEqual(errors, [])
   assert.deepEqual(received[0].payload.file.data, data)
-  assert.equal(openCount, 1, 'the key is opened once for the three parts')
+  assert.equal(openCount, 1, 'the key is opened once for all the parts')
+  assert.equal(received[0].meta.senderEncPub, vaultA.encPub)
+})
+
+test('the mailbox: what is inside must be sealed by whoever sealed the notice', async () => {
+  const vaultA = await fakeVault()
+  const vaultB = await fakeVault()
+  const vaultC = await fakeVault()
+  const ident = (v) => ({
+    getEncryptionPubkey: async () => v.encPub,
+    encrypt: (r, pt) => v.encrypt(r, pt),
+    decrypt: async (from, _t, s) => ({ plaintext: await v.open(from, s) })
+  })
+  const { a, b, received, errors, deliver } = await pairOfClients({ sealingA: identitySealing(ident(vaultA)), sealingB: identitySealing(ident(vaultB)) })
+  const box = fakeBucket()
+  b._fetch = box.fetchImpl
+  // C sella algo para B y A manda el aviso como si fuera suyo.
+  const c = new WebSocketProxyClient({ url: 'wss://x', enableWebRTC: false, requireSealed: true, sealing: identitySealing(ident(vaultC)) })
+  const payload = { file: { data: fileBytes(1000) } }
+  const sealC = await c._sealerFor(true, vaultB.encPub, 'PK-B', false)
+  const envelope = await sealC(c._measure(payload).whole)
+  const notice = await postToMailbox({ mailbox: box.mailbox }, envelope, { fetchImpl: box.fetchImpl })
+  await a.sendSealedTo('B', notice, { peerPubkey: 'PK-B', peerEncPub: vaultB.encPub })
+  await deliver(a.sent)
+  assert.equal(received.length, 0)
+  assert.equal(errors[0]?.code, 'mailbox-sender-mismatch')
+
+  // Y el mismo camino con el sobre de A sí entra.
+  a.sent = []
+  const sealA = await a._sealerFor(true, vaultB.encPub, 'PK-B', false)
+  const okNotice = await postToMailbox({ mailbox: box.mailbox }, await sealA(a._measure(payload).whole), { fetchImpl: box.fetchImpl })
+  await a.sendSealedTo('B', okNotice, { peerPubkey: 'PK-B', peerEncPub: vaultB.encPub })
+  await deliver(a.sent)
+  assert.deepEqual(received[0]?.payload.file.data, payload.file.data)
   assert.equal(received[0].meta.senderEncPub, vaultA.encPub)
 })
 

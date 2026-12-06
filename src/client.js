@@ -5,6 +5,7 @@ import { WebRTCManager, RTC_TAG, DEFAULT_ICE_SERVERS, loadNodePeerConnection, re
 import { BluetoothManager } from './ble/manager.js'
 import { BLE_TAG } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
+import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig } from './mailbox.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
@@ -29,6 +30,8 @@ const HELLO_TAG = '__cc_hello__'
 //    desde 0.33.0; esto es lo que deja trocear a `send` y `sendToOrQueue`, que llevan lo que la
 //    app ya cifró por su cuenta (el canal de `@dotrino/remote-agent`).
 const SPEAKS = ['binary', 'parts']
+/** Cuánto espera lo grande a que abra un canal directo antes de ir al buzón (o fallar). */
+const DIRECT_WAIT_MS = 10000
 
 /** @typedef {import('./index.js').WebSocketProxyClientOptions} WebSocketProxyClientOptions */
 /** @typedef {import('./index.js').SignFn} SignFn */
@@ -115,6 +118,15 @@ export class WebSocketProxyClient {
     this.connectTimeout = options.connectTimeout ?? 15000
     this.enableWebRTC = options.enableWebRTC !== false
     this.iceServers = options.iceServers || null
+    /**
+     * EL TRANSPORTE DEL PERFIL (docs/transporte-del-perfil.md): de dónde salen el TURN y el buzón.
+     * `{ ice(), mailbox() }`; en el navegador, `identity.vaultTransport('ice' | 'mailbox')`. Sin
+     * él no hay TURN (no hay TURN público) y lo grande solo sale por canal directo.
+     * @type {import('./index.js').ProfileTransport | null}
+     */
+    this._transport = options.transport || null
+    /** Para las pruebas: el `fetch` del buzón. */
+    this._fetch = options.fetch || undefined
 
     /**
      * Refuse to send or accept directed messages in the clear.
@@ -888,13 +900,19 @@ export class WebSocketProxyClient {
     const m = this._measure(payload)
     const queueMax = m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS
     if (m.len > queueMax) {
-      const tokens = await Promise.all(list.map((pk) => this.locate(pk, { app: opts.app })))
-      const missing = list.filter((_, i) => !tokens[i])
-      if (missing.length) {
-        throw errorWithCode(`sendSealed: ${m.len} ${m.bin ? 'bytes' : 'chars'} is more than can wait in the proxy (${queueMax}), and ${missing.length === list.length ? 'the peer is' : `${missing.length} of the peers are`} not connected to take it live`, 'too-big-for-queue')
-      }
-      for (let i = 0; i < list.length; i++) {
-        await this.sendSealedTo(/** @type {string} */ (tokens[i]), payload, { peerPubkey: list[i], peerEncPub, pilar })
+      // LO GRANDE NO VA POR EL PROXIO (parts.js, dueño 2026-12-06): por canal directo con quien
+      // esté conectado, o por el buzón del perfil. Se resuelve el camino de TODOS antes de mandar
+      // nada: mandar a unos y fallar con otros deja a la app sin saber quién lo tiene.
+      const routes = await Promise.all(list.map(async (pk) => {
+        const token = await this.locate(pk, { app: opts.app })
+        if (token && await this._waitDirect(token)) return { pk, token }
+        if (typeof this._transport?.mailbox === 'function') return { pk, token: null }
+        return null
+      }))
+      if (routes.some((r) => !r)) throw needsDirectOrConfig(m.len, m.bin)
+      for (const r of /** @type {Array<{ pk: string, token: string | null }>} */ (routes)) {
+        if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar })
+        else await this._sendViaMailbox(r.pk, payload, m, { peerEncPub, pilar, ...opts })
       }
       return
     }
@@ -956,8 +974,8 @@ export class WebSocketProxyClient {
     // mensaje del camino que toca sale en partes. El tamaño de parte lo decide el camino
     // de ahora: el canal directo admite mucho menos por mensaje que el proxio.
     const m = this._measure(payload)
-    const direct = tokens.length === 1 && !!this._directFor(tokens[0])
-    const size = m.bin ? (direct ? DIRECT_PART_BYTES : PROXY_PART_BYTES) : (direct ? DIRECT_PART_CHARS : PROXY_PART_CHARS)
+    let direct = tokens.length === 1 && !!this._directFor(tokens[0])
+    let size = m.bin ? (direct ? DIRECT_PART_BYTES : PROXY_PART_BYTES) : (direct ? DIRECT_PART_CHARS : PROXY_PART_CHARS)
     const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
     const queueMax = m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS
     // Por token decide lo que dijo ESA conexión: lo recordado de la identidad puede ser de una
@@ -972,11 +990,18 @@ export class WebSocketProxyClient {
       this.send(tokens, envelope)
       return
     }
-    // Por el proxio en vivo hay tope (parts.js): lo que pasa de él solo sale por canal
-    // directo. Se pide el canal para que el siguiente intento lo encuentre abierto.
+    // Por el proxio va como mucho una parte (parts.js): lo que pasa de ahí espera al canal
+    // directo o va al buzón del perfil. Si no hay ninguno, el error claro (§5).
     if (!direct && m.len > relayMax) {
-      this._upgradeDirect(tokens)
-      throw errorWithCode(`sendSealedTo: ${m.len} ${m.bin ? 'bytes' : 'chars'} is more than goes through the proxy live (${relayMax}); it needs a direct channel`, 'too-big-for-relay')
+      if (tokens.length === 1 && await this._waitDirect(tokens[0])) {
+        direct = true
+        size = m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS
+      } else if (tokens.length === 1 && peerPubkey && typeof this._transport?.mailbox === 'function') {
+        await this._sendViaMailbox(peerPubkey, payload, m, { peerEncPub, pilar })
+        return
+      } else {
+        throw needsDirectOrConfig(m.len, m.bin)
+      }
     }
     // Si el token muere a mitad, lo que quede se iría a la cola por pubkey; solo se permite
     // si el mensaje entero cabe ahí. Si no, se dice (`too-big-for-queue`), no se deja.
@@ -1091,9 +1116,8 @@ export class WebSocketProxyClient {
       const pk = peerPubkey || this.pubkeyOfToken(t) || undefined
       const job = pieces
         ? async () => {
-          if (!this._directFor(t) && pieces.len > RELAY_MAX_CHARS) {
-            this._upgradeDirect([t])
-            throw errorWithCode(`send: ${pieces.len} chars is more than goes through the proxy live (${RELAY_MAX_CHARS}); it needs a direct channel`, 'too-big-for-relay')
+          if (!this._directFor(t) && pieces.len > RELAY_MAX_CHARS && !(await this._waitDirect(t))) {
+            throw needsDirectOrConfig(pieces.len, false)
           }
           for (const piece of pieces.list) {
             if (pk) await this._sendPiece(t, this._wire(piece), pk, pieces.len <= QUEUE_MAX_CHARS, pieces.len <= RELAY_MAX_CHARS)
@@ -1655,7 +1679,9 @@ export class WebSocketProxyClient {
           return
         }
         const senderEncPub = (this._bySealing(env.k) && this.sealing?.senderOf?.(env.k)) || null
-        this._handOpened(from, opened, { ...meta, sealed: true, ...(senderEncPub ? { senderEncPub } : {}) })
+        const m2 = this._mailboxMeta(from, meta, senderEncPub)
+        if (!m2) return
+        this._handOpened(from, opened, { ...m2, sealed: true, ...(senderEncPub ? { senderEncPub } : {}) })
         return
       }
       payload = env
@@ -1670,7 +1696,9 @@ export class WebSocketProxyClient {
         // Quién selló (la llave de cifrado), si el sobre lo dice: es lo que autentica al
         // remitente, porque solo quien tiene esa privada pudo armarlo.
         const senderEncPub = (this._bySealing(payload) && this.sealing?.senderOf?.(payload)) || null
-        this._handOpened(from, opened, { ...meta, sealed: true, ...(senderEncPub ? { senderEncPub } : {}) })
+        const m2 = this._mailboxMeta(from, meta, senderEncPub)
+        if (!m2) return
+        this._handOpened(from, opened, { ...m2, sealed: true, ...(senderEncPub ? { senderEncPub } : {}) })
       } catch (e) {
         // Sealed to somebody else, or tampered with. Staying quiet is the point.
         this._emit('error', { type: 'undecipherable', from, error: e })
@@ -1678,8 +1706,8 @@ export class WebSocketProxyClient {
       return
     }
 
-    if (this.requireSealed) {
-      this._emit('error', { type: 'unsealed', reason: 'plaintext_rejected', from })
+    if (this.requireSealed || meta.viaMailbox) {
+      this._emit('error', { type: 'unsealed', reason: meta.viaMailbox ? 'mailbox_plaintext' : 'plaintext_rejected', from })
       return
     }
     // En claro también se rearma (0.49.0): lo que la app cifró por su cuenta llega en partes.
@@ -1693,6 +1721,15 @@ export class WebSocketProxyClient {
    * @param {MessageMeta} fullMeta
    */
   _handOpened (from, opened, fullMeta) {
+    if (isMailboxNotice(opened)) {
+      // Solo sellado y de primer nivel: un aviso dentro de lo bajado de un buzón no se sigue.
+      if (!fullMeta.sealed || fullMeta.viaMailbox) {
+        this._emit('error', { type: 'mailbox_failed', from, code: 'mailbox-bad-notice' })
+        return
+      }
+      this._fetchMailbox(from, opened, fullMeta)
+      return
+    }
     if (isPart(opened)) {
       // Se agrupa por quien selló: solo esa llave pudo armar cada parte.
       const sender = fullMeta.senderEncPub || fullMeta.fromPubkey || from || ''
@@ -1853,9 +1890,7 @@ export class WebSocketProxyClient {
     // repita. Se apunta al pedirlo y no al confirmarlo: si la identificación falla,
     // el saludo tampoco sale (el proxio no reparte a una conexión sin identidad).
     this.myPublickey = data.publickey
-    if (this._rtc && typeof sign === 'function' && data.publickey) {
-      done.then(() => this.enableTurn({ publicKey: data.publickey, sign: /** @type {SignFn} */ (sign) })).catch(() => {})
-    }
+    if (this._rtc && data.publickey) done.then(() => this._profileIce()).catch(() => {})
     // ANUNCIAR LA LLAVE DE CIFRADO, y por detrás. Identificarse es lo que da dirección a
     // esta identidad; anunciar su llave es lo que hace que alguien pueda sellarle sin
     // haberla emparejado antes. Va después y sin bloquear, como TURN: esperar a esto
@@ -1875,91 +1910,131 @@ export class WebSocketProxyClient {
   }
 
   /**
-   * Pedir al proxy credenciales TURN temporales (Cloudflare) para WebRTC.
-   * Requiere haber llamado antes a `identify` en ESTA conexión con la misma
-   * pubkey: el proxy solo emite a conexiones identificadas (así el TURN se
-   * usa solo desde apps Dotrino y no como relay abierto). Las credenciales
-   * expiran solas (TTL corto) y hay cuota por pubkey/hora.
-   *
-   * @param {import('./index.js').TurnCredentialsOptions} opts
-   * @returns {Promise<import('./index.js').TurnCredentials>}
+   * El transporte del perfil, cuando llega después de crear el cliente (la identidad suele
+   * estar lista más tarde que la conexión). Si ya hay identidad, pide el TURN enseguida.
+   * @param {import('./index.js').ProfileTransport | null} transport
    */
-  async getTurnCredentials ({ publicKey, sign } = /** @type {any} */ ({})) {
-    if (!publicKey || typeof sign !== 'function') {
-      throw new Error('getTurnCredentials requires { publicKey, sign }')
-    }
-    const data = { op: 'turn-credentials', publickey: publicKey, ts: Date.now() }
-    const signature = await normalizeSignature(sign, data)
-    const res = await this._request({ type: 'turn-credentials', data, signature }, 'turn-credentials')
-    return {
-      enabled: !!res.enabled,
-      iceServers: res.iceServers || null,
-      expiresAt: res.expiresAt || null
-    }
+  setTransport (transport) {
+    this._transport = transport || null
+    if (this.myPublickey) this._profileIce().catch(() => {})
   }
 
   /**
-   * Activar TURN para WebRTC: obtiene credenciales temporales del proxy, las
-   * inyecta como ICE servers (junto a los STUN por defecto) y las renueva
-   * sola antes de expirar. Si el proxy no tiene TURN configurado, no cambia
-   * nada (los peers siguen STUN-only con fallback al proxy).
+   * EL TURN DEL PERFIL (dueño, 2026-12-06: no hay TURN público). Pide credenciales cortas al
+   * transporte del perfil, las pone como servidores ICE junto a los STUN y las renueva antes de
+   * que caduquen. Afecta a las conexiones nuevas.
    *
-   * Afecta a las conexiones P2P NUEVAS (los peers ya negociados conservan su
-   * configuración). Llamalo después de `identify`.
-   *
-   * @param {import('./index.js').TurnCredentialsOptions} opts  Igual que getTurnCredentials ({ publicKey, sign }).
-   * @returns {Promise<boolean>} true si TURN quedó activo.
+   * Si no hay (sin TURN en el perfil, sin el permiso `transport`, sin emparejar) se sigue sin
+   * relevo y se dice por `turn_unavailable` y en `stats()`. Eso no se arregla solo, así que no se
+   * reintenta; lo demás (bóveda apagada, red) se reintenta a los 5 min.
+   * @returns {Promise<boolean>} true si el relevo quedó activo
    */
-  async enableTurn ({ publicKey, sign } = /** @type {any} */ ({})) {
-    if (!this._rtc) throw new Error('WebRTC is disabled in this client')
+  async _profileIce () {
+    const ice = this._transport?.ice
+    if (!this._rtc || typeof ice !== 'function') return false
     if (this._turnTimer) {
       clearTimeout(this._turnTimer)
       this._turnTimer = null
     }
+    /** @param {() => void} fn @param {number} ms */
+    const later = (fn, ms) => {
+      this._turnTimer = setTimeout(() => { this._turnTimer = null; fn() }, ms)
+      this._turnTimer.unref?.()
+    }
     let res
     try {
-      res = await this.getTurnCredentials({ publicKey, sign })
+      res = await ice()
+      if (!res || !Array.isArray(res.iceServers) || !res.iceServers.length) {
+        throw errorWithCode('transport: ice() gave no servers', 'no-turn')
+      }
     } catch (err) {
-      const e = /** @type {{ status?: number, retryAfterMs?: number, code?: string } | null | undefined} */ (err)
-      if (e?.status !== 429) throw err
-      // 429: EL PROXIO DICE «AHORA NO» (tope diario de tráfico, cuota por hora, o no puede
-      // leer el consumo). No es un fallo: se sigue por el proxio, que es el escalón que
-      // siempre funciona. Se quita el relevo que hubiera (sus credenciales ya no se
-      // renuevan), se dice por un evento y en `stats()`, y se vuelve a pedir cuando el
-      // proxio dice que se puede — si no, un aparato que pasó por un día con el tope
-      // alcanzado se quedaría sin relevo hasta su siguiente reconexión.
+      const code = codeOf(err) || null
       this._rtc.setIceServers(DEFAULT_ICE_SERVERS)
-      const retryAfterMs = Math.max(60000, Number(e?.retryAfterMs) || 0)
-      this._turn = { active: false, code: e?.code || null, retryAt: Date.now() + retryAfterMs }
-      this._emit('turn_unavailable', { code: e?.code || null, retryAfterMs })
-      this._turnTimer = setTimeout(() => {
-        this._turnTimer = null
-        this.enableTurn({ publicKey, sign }).catch(() => {})
-      }, retryAfterMs)
+      const permanent = ['no-turn', 'no-transport-permission', 'not-paired', 'transport-incomplete', 'transport-unknown-provider'].includes(/** @type {string} */ (code))
+      const retryAfterMs = permanent ? null : 5 * 60 * 1000
+      this._turn = { active: false, code, retryAt: retryAfterMs ? Date.now() + retryAfterMs : null }
+      this._emit('turn_unavailable', { code, retryAfterMs })
+      if (retryAfterMs) later(() => { this._profileIce().catch(() => {}) }, retryAfterMs)
       return false
     }
-    if (!res.enabled || !res.iceServers) {
-      this._turn = { active: false, code: 'turn-disabled', retryAt: null }
-      return false
-    }
-    this._turn = { active: true, code: null, expiresAt: res.expiresAt || null }
+    this._turn = { active: true, code: null, expiresAt: res.expires || null }
     // En Node el relevo va con su dirección IPv4 ya escrita (ver `pinTurnToIPv4`).
     const turnServers = await pinTurnToIPv4(res.iceServers)
     this._rtc.setIceServers([...turnServers, ...DEFAULT_ICE_SERVERS])
-    // Renovar con margen antes de expirar (mínimo 30 s entre renovaciones)
-    const refreshIn = Math.max(30000, (res.expiresAt || 0) - Date.now() - 60000)
-    this._turnTimer = setTimeout(() => {
-      this._turnTimer = null
-      this.enableTurn({ publicKey, sign }).catch(() => {
-        // Sin conexión o cuota: reintento suave en 60 s; mientras tanto los
-        // peers nuevos usan los STUN por defecto.
-        this._turnTimer = setTimeout(() => {
-          this._turnTimer = null
-          this.enableTurn({ publicKey, sign }).catch(() => {})
-        }, 60000)
-      })
-    }, refreshIn)
+    // Renovar con margen antes de que caduquen (mínimo 30 s entre renovaciones).
+    later(() => { this._profileIce().catch(() => {}) }, Math.max(30000, (res.expires || 0) - Date.now() - 60000))
     return true
+  }
+
+  /**
+   * ESPERAR AL CANAL DIRECTO, solo para lo que no cabe por el proxio. Lo pequeño nunca espera
+   * (sale por donde se pueda ahora); lo grande no tiene otro camino en vivo, así que se intenta
+   * abrir y se espera un rato: WebRTC (directo o por el TURN del perfil) y Bluetooth.
+   * @param {string} token
+   * @param {number} [ms]
+   * @returns {Promise<boolean>}
+   */
+  async _waitDirect (token, ms = DIRECT_WAIT_MS) {
+    if (this._directFor(token)) return true
+    if (!this._rtc && !this._ble?.available) return false
+    if (this._ble?.available && !this._ble.isOpen(token)) this._ble.upgrade(token)
+    const rtc = this._rtc
+    if (rtc && !rtc.isOpen(token)) {
+      Promise.resolve().then(() => this._prepareWebRTC()).then(() => rtc.connect(token)).catch(() => {})
+    }
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      if (this._directFor(token)) return true
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    return !!this._directFor(token)
+  }
+
+  /**
+   * POR EL BUZÓN DEL PERFIL (mailbox.js): el mensaje entero, sellado, al bucket; y por el proxio
+   * solo el aviso, que es pequeño y puede esperar en la cola.
+   * @param {string} pk
+   * @param {any} payload
+   * @param {Measured} m
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
+   */
+  async _sendViaMailbox (pk, payload, m, { peerEncPub, pilar = false, ...opts } = {}) {
+    const transport = this._transport
+    if (typeof transport?.mailbox !== 'function') throw needsDirectOrConfig(m.len, m.bin)
+    const encPub = peerEncPub || await this.encPubOf(pk)
+    const seal = await this._sealerFor(m.bin, encPub, pk, pilar)
+    const envelope = await seal(m.bin ? m.whole : payload)
+    const notice = await postToMailbox(/** @type {any} */ (transport), envelope, { fetchImpl: this._fetch })
+    await this.sendSealed([pk], notice, { peerEncPub: encPub, pilar, ...opts })
+  }
+
+  /**
+   * Llegó un aviso del buzón: se baja, se comprueba y se entrega como si hubiera llegado por el
+   * canal. Lo de dentro tiene que venir sellado por la MISMA llave que selló el aviso.
+   * @param {string} from @param {any} notice @param {MessageMeta} meta
+   */
+  async _fetchMailbox (from, notice, meta) {
+    let payload
+    try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch }) } catch (e) {
+      this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'mailbox-failed', error: e })
+      return
+    }
+    await this._deliver(from, payload, { ...meta, viaMailbox: true, mailboxSender: meta.senderEncPub || null })
+  }
+
+  /**
+   * Lo que vino del buzón: ¿lo selló quien selló el aviso? Si no, se descarta y se dice.
+   * @param {string} from @param {MessageMeta} meta @param {string | null} senderEncPub
+   * @returns {MessageMeta | null}  el meta limpio, o null si no cuadra
+   */
+  _mailboxMeta (from, meta, senderEncPub) {
+    if (!meta.viaMailbox) return meta
+    const { mailboxSender, ...clean } = meta
+    if ((mailboxSender || null) !== (senderEncPub || null)) {
+      this._emit('error', { type: 'mailbox_sender_mismatch', from, code: 'mailbox-sender-mismatch' })
+      return null
+    }
+    return clean
   }
 
   /**
@@ -2459,7 +2534,6 @@ export class WebSocketProxyClient {
       case 'push-scheduled':
       case 'push-canceled':
       case 'push-list':
-      case 'turn-credentials':
       case 'pair-code':
       case 'pair-redeem':
       case 'encpub-announced':
