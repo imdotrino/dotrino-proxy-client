@@ -1,7 +1,7 @@
 # El transporte remoto sale del perfil: TURN y buzón en un cajón de la bóveda
 
-> Decidido por el dueño el 2026-12-06. Estado: **diseño, sin implementar**. Las fases están al
-> final.
+> Decidido por el dueño el 2026-12-06. Estado: **fase 1 hecha** (bóveda, permiso, identity);
+> fases 2 a 5 sin hacer. Las fases están al final.
 
 ## 1. Qué cambia
 
@@ -52,24 +52,40 @@ Se descartan las credenciales TURN fijas: cada aparato tendría una credencial q
 | `MAILBOX_ACCESS_KEY_ID`, `MAILBOX_SECRET_ACCESS_KEY` | llave con permiso solo sobre ese bucket |
 | `MAILBOX_TTL_HOURS` | cuánto vive un objeto; la bóveda lo usa en las URLs, y el bucket debe tener una regla de ciclo de vida igual o mayor |
 
-## 3. Quién emite: la bóveda, no el aparato
+## 3. Quién emite: el aparato con el permiso `transport`
 
-Las llaves del cajón **no salen de la bóveda**. Un aparato pide y recibe algo corto y caducable,
-sellado para él (como `vault.secrets`):
+La bóveda cerrada no abre cajones (abrir pide la llave de recuperación, que solo existe con la
+bóveda abierta), así que no puede emitir nada. Decisión del dueño: *«a los que tienen el permiso
+de transporte se les hace sus sobres y listo»*.
 
-| Op | Devuelve |
+- **Permiso `transport` del acta** (identity ≥ 0.141.0). Se asigna como cualquier otro. Su scope
+  es `vault:secrets:transport`. Emparejar no lo da: se concede a mano.
+- **La bóveda envuelve el cajón `transport` a los aparatos con el permiso** (vault ≥ 0.124.0,
+  `nsMembers` → `memberCanReadSecrets`). Al dar o quitar el permiso cambia el acta y el llavero
+  se rehace.
+- **El aparato lo pide por `vault.secrets`**, el mismo mostrador que un servicio, con
+  `publicOnly`: **las variables del cajón se guardan públicas**, para que pedirlas no haga sonar
+  el teléfono.
+- **En el navegador, el cajón se abre dentro del iframe de identidad** (identity ≥ 0.142.0,
+  `identity.vaultTransport(op)`), con `openDrawer` de `@dotrino/vault/drawer`. A la app solo le
+  sale lo corto:
+
+| `op` | Devuelve |
 |---|---|
-| `transport.ice` | `{ iceServers, expires }`, credenciales de 10 min |
-| `transport.mailbox` | `{ put, get, expires }`, dos URLs firmadas para el mismo objeto nuevo |
-| `transport.status` | qué hay configurado (`{ turn: bool, mailbox: bool }`), sin valores |
+| `status` | `{ turn, mailbox }`, sin valores |
+| `ice` | `{ iceServers, expires }`, credenciales de 10 min |
+| `mailbox` | `{ put, get, key, expires }`, dos URLs firmadas para el mismo objeto nuevo |
 
-- **Quién puede pedir:** cualquier miembro del acta de la cuenta. No hay permiso nuevo: sin
-  transporte la cuenta no funciona, y una condición más no protege nada.
-- **Bóveda apagada:** la petición va a otra bóveda encendida de la cuenta (regla de bóvedas
-  apagadas). Si ninguna contesta, no hay TURN ni buzón: lo pequeño sigue por el proxio y lo
-  grande falla con el error de §5.
+- Errores con `code`: `not-paired`, `no-transport-permission`, `no-turn`, `no-mailbox`,
+  `transport-incomplete`, `turn-provider-error`.
+- Las credenciales y URLs se calculan con `profileTransport.js` de este paquete (funciones puras,
+  URLs SigV4 comprobadas contra botocore). Kotlin y Swift harán lo mismo en `dotrino-native`.
+- **Bóveda apagada:** el aparato guarda el cajón abierto en memoria 5 min. Pasado eso, sin bóveda
+  (ni réplica) no hay TURN ni buzón: lo pequeño sigue por el proxio y lo grande falla con §5.
 - **Lo paga el usuario:** el ancho de banda del TURN y el del buzón van a su cuenta de Cloudflare,
   a su VPS o a su bucket.
+- **Lo que cuesta:** las llaves del cajón están en cada aparato con el permiso (en el iframe, no en
+  la app). Por eso el permiso no se da al emparejar.
 
 ## 4. El buzón
 
@@ -98,8 +114,8 @@ No hay repliegue al proxio.
 
 ## 6. `proxy-client`
 
-- Opción `transport: { ice(), mailbox() }`: las funciones que piden a la bóveda. Las da
-  `@dotrino/identity` (`identity.transport`), y la app solo las pasa. Se quita
+- Opción `transport: { ice(), mailbox() }`: las funciones que piden el transporte. Las da
+  `@dotrino/identity` (`identity.vaultTransport('ice' | 'mailbox')`), y la app solo las pasa. Se quita
   `getTurnCredentials` y el `enableTurn` que pedía al proxio.
 - Lo de hasta 768 KB sale ya por el mejor camino que haya. Lo de más espera al canal directo o
   al TURN (no puede ir por el proxio). Si no sale, va al buzón, y si no hay buzón, error de §5.
@@ -126,9 +142,11 @@ No hay repliegue al proxio.
 
 ## 9. Fases
 
-1. **Bóveda:** cajón `transport`, ops `transport.ice`, `transport.mailbox` y `transport.status`,
-   apartado Transporte en la consola. En las cinco versiones (binario, pestaña, extensión, Lambda,
-   consola). `identity.transport` en `@dotrino/identity`.
+1. **Bóveda y permiso — hecha (2026-12-06):** permiso `transport` (identity 0.141.0), el cajón
+   se envuelve por permiso (vaultd 0.200.0 / vault 0.124.0), `identity.vaultTransport` (identity
+   0.142.0) y `profileTransport.js` (proxy-client 0.52.0). Smoke: `dotrino-test`
+   `smoke:profile-transport`. Falta: la extensión con el núcleo nuevo, y un apartado propio
+   «Transporte» en la consola (hoy el cajón se edita como cualquier otro).
 2. **`proxy-client`:** fuente de TURN desde la bóveda, corte de 768 KB, buzón transparente,
    error de §5. Lo mismo en `dotrino-native`.
 3. **Proxio:** quitar el TURN público y aplicar el corte en el servidor. Mover la llave de
