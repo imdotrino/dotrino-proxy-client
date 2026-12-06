@@ -136,3 +136,17 @@ test('un saludo con ask se contesta aunque ya se hubiera saludado (locate), y la
   assert.equal(b.sent.length, 2, 'con ask, sí')
   assert.equal(JSON.parse(b.sent[1].message).ask, undefined, 'la respuesta no pide otra')
 })
+
+test('de quién es un token también lo dice el proxio (from_publickey), sin esperar al saludo', () => {
+  const c = client()
+  c.myPublickey = 'PK-MIA'
+  assert.equal(c.pubkeyOfToken('TABLETA'), null)
+  c._handleFrame(JSON.stringify({ type: 'message', from: 'TABLETA', from_publickey: 'PK-TABLETA', message: JSON.stringify({ type: 'DM_ACK', id: 'x' }) }))
+  assert.equal(c.pubkeyOfToken('TABLETA'), 'PK-TABLETA')
+  // Un saludo después con OTRA identidad no la pisa: se dice como conflicto.
+  const errs = []
+  c.on('error', (e) => errs.push(e.code))
+  c._handleFrame(JSON.stringify({ type: 'message', from: 'TABLETA', message: JSON.stringify({ t: '__cc_hello__', publickey: 'PK-IMPOSTOR' }) }))
+  assert.equal(c.pubkeyOfToken('TABLETA'), 'PK-TABLETA')
+  assert.deepEqual(errs, ['hello-conflict'])
+})

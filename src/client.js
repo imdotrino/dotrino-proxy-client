@@ -2476,6 +2476,14 @@ export class WebSocketProxyClient {
           try { parsed = JSON.parse(message) } catch (_) { parsed = null }
         }
         this._traffic.peer('in', 'proxy', { token: from || null, pubkey: from_publickey || this._tokenPubkeys.get(from) || null }, utf8Length(message))
+        // DE QUIÉN ES ESTE TOKEN, dicho por el proxio: `from_publickey` es la llave con la que esa
+        // conexión se identificó (firmado), más fiable que un saludo, que no autentica. Sin esto un
+        // token solo se conocía por el saludo, y si el saludo no llegaba (dos proxios federados) la
+        // política de canal directo (`acceptDirectFrom`) no lo reconocía: la otra punta se quedaba
+        // «negociando WebRTC» para siempre (dueño, 2026-12-06, la tablet con la terminal).
+        if (typeof from === 'string' && from && typeof from_publickey === 'string' && from_publickey && !this._tokenPubkeys.has(from)) {
+          this._tokenPubkeys.set(from, from_publickey)
+        }
         if (this._rtc && parsed && parsed.t === RTC_TAG) {
           this._rtc.handleIncoming(from, parsed)
           break
