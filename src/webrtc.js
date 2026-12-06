@@ -69,6 +69,8 @@ let _PCLookedUp = false
  *   wasOpened?: boolean,
  *   closing?: boolean,
  *   busy?: number,
+ *   failedAt?: number,
+ *   negTimer?: ReturnType<typeof setTimeout> | null,
  * }} PeerState
  */
 
@@ -86,6 +88,12 @@ export function usable (peer) {
 
 /** Lo que se espera a que el canal directo vacíe su búfer antes de darlo por muerto. */
 export const STALL_MS = 5000
+
+/** Lo que puede tardar una negociación antes de darla por fallida (ICE con TURN tarda segundos). */
+export const NEGOTIATE_TIMEOUT_MS = 30_000
+
+/** Cuándo se vuelve a probar un canal directo que falló. */
+export const RETRY_AFTER_FAIL_MS = 2 * 60_000
 
 /** @param {typeof RTCPeerConnection | null} impl */
 export function setPeerConnection (impl) { _PC = impl; _PCLookedUp = true }
@@ -238,7 +246,7 @@ export class WebRTCManager {
    */
   trySend (to, payloadString) {
     if (this.closed) return false
-    const peer = this._ensurePeer(to)
+    const peer = this._peerFor(to)
     if (usable(peer)) {
       try {
         // `send` tiene una sobrecarga por tipo y no acepta la unión; el canal lleva las dos.
@@ -251,6 +259,18 @@ export class WebRTCManager {
     }
     if (!peer.negotiating && !peer.failed) this._startNegotiation(peer).catch(() => {})
     return false
+  }
+
+  /**
+   * EL PAR DE `to`, y si falló hace rato, uno nuevo. Un fallo no es para siempre: la otra punta
+   * pudo actualizarse o cambiar de red. Se vuelve a probar pasado `RETRY_AFTER_FAIL_MS`, no en
+   * cada mensaje, para no llenarle la cola de señales a quien no contesta.
+   * @param {string} to @returns {PeerState}
+   */
+  _peerFor (to) {
+    const old = this.peers.get(to)
+    if (old?.failed && Date.now() - (old.failedAt || 0) >= RETRY_AFTER_FAIL_MS) this.closePeer(to)
+    return this._ensurePeer(to)
   }
 
   /**
@@ -295,9 +315,10 @@ export class WebRTCManager {
    */
   connect (to) {
     if (this.closed) return Promise.reject(new Error('WebRTC closed'))
-    const peer = this._ensurePeer(to)
+    const peer = this._peerFor(to)
     if (usable(peer)) return Promise.resolve()
-    if (!peer.negotiating) this._startNegotiation(peer).catch(() => {})
+    if (!peer.negotiating && !peer.failed) this._startNegotiation(peer).catch(() => {})
+    else if (peer.failed) return Promise.reject(new Error('WebRTC failed'))
     return new Promise(/** @param {() => void} resolve @param {(e: Error) => void} reject */ (resolve, reject) => {
       peer.openWaiters.push({ resolve, reject })
     })
@@ -318,6 +339,7 @@ export class WebRTCManager {
     if (!peer) return
     this.peers.delete(to)
     peer.closing = true
+    if (peer.negTimer) clearTimeout(peer.negTimer)
     try { if (peer.dc) peer.dc.close() } catch (_) {}
     if (!peer.busy) this._closePC(peer)
   }
@@ -488,10 +510,32 @@ export class WebRTCManager {
         // solo, así que no hay ofertas cruzadas.
         this._signal(peer, { kind: 'start' })
       }
+      this._armNegotiationTimer(peer)
     } catch (e) {
       this.emit('error', { type: 'webrtc_start', error: e, peer: peer.remote })
       this._failPeer(peer)
     }
+  }
+
+  /**
+   * UNA NEGOCIACIÓN SIN RESPUESTA SE DA POR FALLIDA. Si la otra punta no contesta —no reconoce
+   * este token, no tiene WebRTC, o sin TURN no hay camino entre las dos redes— el par se quedaba
+   * «negociando WebRTC» para siempre (dueño, 2026-12-06: «¿qué tanto negocia?»). Pasado el plazo
+   * se marca fallido, se suelta la conexión y se dice (`webrtc_timeout`); los mensajes siguen por
+   * el proxio, y se vuelve a probar más tarde (`_peerFor`).
+   * @param {PeerState} peer
+   */
+  _armNegotiationTimer (peer) {
+    if (peer.negTimer) clearTimeout(peer.negTimer)
+    peer.negTimer = setTimeout(() => {
+      peer.negTimer = null
+      if (peer.closing || usable(peer) || peer.failed) return
+      this.emit('webrtc_timeout', peer.remote)
+      this._failPeer(peer)
+      try { if (peer.dc) peer.dc.close() } catch (_) {}
+      if (peer.pc && !peer.busy) this._closePC(peer)
+    }, NEGOTIATE_TIMEOUT_MS)
+    peer.negTimer.unref?.()
   }
 
   /** @param {PeerState} peer @param {RTCDataChannel} dc */
@@ -501,6 +545,7 @@ export class WebRTCManager {
     try { dc.binaryType = 'arraybuffer' } catch (_) {}
     dc.onopen = () => {
       peer.wasOpened = true
+      if (peer.negTimer) { clearTimeout(peer.negTimer); peer.negTimer = null }
       // Por dónde salió: directo o por TURN. Por detrás, sin retrasar a nadie.
       this.probeRoute(peer).catch(() => {})
       this.emit('webrtc_open', peer.remote)
@@ -531,7 +576,9 @@ export class WebRTCManager {
   /** @param {PeerState} peer */
   _failPeer (peer) {
     peer.failed = true
+    peer.failedAt = Date.now()
     peer.negotiating = false
+    if (peer.negTimer) { clearTimeout(peer.negTimer); peer.negTimer = null }
     const waiters = peer.openWaiters
     peer.openWaiters = []
     const err = new Error('WebRTC failed')
