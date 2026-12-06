@@ -153,11 +153,30 @@ No hay repliegue al proxio.
    Probado: vectores compartidos y, en nativo, e2e contra proxio y bóveda reales
    (`dotrino-native/test-vectors/e2e-transport.mjs`) en Kotlin y Swift. Lo que no hay en nativo:
    `sendSealed` por pubkey no busca el token del otro para ir directo (va al buzón o falla).
-3. **Proxio:** quitar el TURN público y aplicar el corte en el servidor. Mover la llave de
-   Cloudflare al cajón `transport` de Dotrino.
-4. **Apps:** pasar `identity.transport`, traducir el error y enlazar al apartado Transporte.
-5. **Roadmap:** `protocol` nuevo, `requires` de cada pieza, y en `broken` lo que mande trozos al
-   proxio.
+3. **Proxio — hecha (2026-12-06):** websocket-proxy 1.12.0, `protocol: 3`: fuera
+   `turn-credentials` (contesta `turn-removed`), `turnCredentials.js`, `turnUsage.js` y `alerts.js`;
+   un mensaje de más de 768 KB más 64 KB de sobre se rechaza con `too-big-for-relay`, en vivo y en
+   la cola. Desplegado en proxy1 y proxy2. **Falta (del dueño):** poner la llave de Cloudflare en el
+   cajón `transport` de la cuenta de Dotrino y quitar `TURN_KEY_*` del cajón `proxy`; las dos cosas
+   piden abrir la bóveda con su contraseña.
+4. **Apps — hecha en lo que pedía TURN (2026-12-06):** `identity.transport` (identity 0.143.0) e
+   `identitySealing(identity)` lo lleva solo (proxy-client 0.54.0); remote-agent 0.44.0 lo pasa en
+   el navegador; `enableTurn(profile)` en nativo (dotrino-native 0.57.0). Desplegadas con los
+   pilares nuevos: messenger (traduce `needs-direct-or-config`), terminal, escritorio remoto, eco,
+   gridgame, chess, cuarenta, padel, chat, temp, critters, diamonds, mundial, trueque, home,
+   perfil, gastos e ia; y las nativas de terminal (Android e iOS), escritorio remoto y grabador
+   (Android). **Falta:** lo que corre en Node (vaultd, content, sealers, social-bot, bots,
+   agentes) no tiene de dónde sacar el transporte del perfil: la bóveda en Node necesita su propia
+   fuente desde su cajón. Siguen en proxy-client < 0.53, mandan partes por el proxio, y el proxio no
+   puede verlas (van selladas). También la extensión de contraseñas (copia vieja) y las apps
+   nativas que no pedían TURN (messenger, notas, padel, contraseñas, songbook), que lo ganan al
+   subir su submódulo y llamar `setTransport`/`enableTurn(profile)`. Sin apartado «Transporte» en
+   la consola todavía.
+5. **Roadmap — hecha (2026-12-06):** proxy 1.12.0 con `protocol: 3` y las fichas al día
+   (`@dotrino/roadmap` 0.4.98). En `broken`: identity 0.142.0, 0.142.1 y 0.143.0, que importaban
+   `@dotrino/vault` por su nombre en lo que las apps empaquetan. Las proxy-client que mandan partes
+   al proxio (0.33–0.52) **no** se marcaron: siguen funcionando, porque el proxio no ve las partes, y
+   marcarlas bloquearía la bóveda, que todavía no puede subir (ver fase 4).
 
 ## 10. Pendiente, fuera de esta fase
 
