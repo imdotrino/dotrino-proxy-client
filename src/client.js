@@ -259,8 +259,19 @@ export class WebSocketProxyClient {
     this._outChains = new Map()
     // Mensajes grandes que llegan en partes (parts.js). Uno que se queda a medias se DICE:
     // con él se pierde el mensaje entero, y eso no puede pasar callado.
+    // Y mientras llega, se AVISA (`incoming`): un archivo grande tarda, y sin aviso el chat no
+    // enseña nada hasta la última parte (dueño, 2026-12-05: «si está sincronizando algo, no
+    // debería aparecer en el chat algo como (...)?»).
+    /** @type {Map<string, { from: string, meta: MessageMeta }>} */
+    this._incoming = new Map()
     this._parts = new Reassembler({
-      onExpire: (info) => this._emit('error', { type: 'parts_incomplete', code: 'parts-incomplete', ...info })
+      onExpire: (info) => {
+        const key = `${info.sender}|${info.id}`
+        const seen = this._incoming.get(key)
+        this._incoming.delete(key)
+        if (seen) this._emit('incoming', seen.from, { id: info.id, got: info.parts - info.missing, of: info.parts, failed: true }, seen.meta)
+        this._emit('error', { type: 'parts_incomplete', code: 'parts-incomplete', id: info.id, parts: info.parts, missing: info.missing })
+      }
     })
     // Las CEK de los mensajes con bytes ya abiertas, por su sobre: todas las partes de un
     // mensaje traen la misma, y abrirla es una vuelta a la bóveda. Pocas: un mensaje vivo.
@@ -1684,10 +1695,26 @@ export class WebSocketProxyClient {
   _handOpened (from, opened, fullMeta) {
     if (isPart(opened)) {
       // Se agrupa por quien selló: solo esa llave pudo armar cada parte.
+      const sender = fullMeta.senderEncPub || fullMeta.fromPubkey || from || ''
+      const id = opened.__dotrino_part?.id
+      const key = `${sender}|${id}`
       let whole
-      try { whole = this._parts.add(fullMeta.senderEncPub || fullMeta.fromPubkey || from || '', opened) }
-      catch (e) { this._emit('error', { type: 'bad_part', from, code: codeOf(e) || 'bad-part', error: e }); return }
-      if (whole !== null) this._emit('message', from, whole, { ...fullMeta, parts: opened.__dotrino_part.n })
+      try { whole = this._parts.add(sender, opened) }
+      catch (e) {
+        if (this._incoming.delete(key)) this._emit('incoming', from, { id, got: 0, of: opened.__dotrino_part.n, failed: true }, fullMeta)
+        this._emit('error', { type: 'bad_part', from, code: codeOf(e) || 'bad-part', error: e })
+        return
+      }
+      const n = opened.__dotrino_part.n
+      if (whole !== null) {
+        this._incoming.delete(key)
+        this._emit('incoming', from, { id, got: n, of: n, done: true }, fullMeta)
+        this._emit('message', from, whole, { ...fullMeta, parts: n })
+        return
+      }
+      this._incoming.set(key, { from, meta: fullMeta })
+      const p = this._parts.progress(sender, id)
+      if (p) this._emit('incoming', from, { id, got: p.got, of: p.of }, fullMeta)
       return
     }
     this._emit('message', from, opened, fullMeta)

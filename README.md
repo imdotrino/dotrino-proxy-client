@@ -123,6 +123,20 @@ avisan cuando cambia.
 - Una versión anterior del pilar no entiende las partes: un mensaje que antes cabía en una sola
   trama sigue saliendo igual, así que solo lo grande necesita la versión nueva al otro lado.
 
+## Mientras llega un mensaje grande: `incoming` (0.51.0+)
+
+Lo que no cabe en una trama llega en partes y la app solo recibe `message` con la última. Para
+enseñar «recibiendo…» mientras tanto, cada parte avisa:
+
+```js
+client.on('incoming', (from, { id, got, of, done, failed }, meta) => {
+  // got de of partes; done: entero (su `message` llega justo después); failed: se quedó a medias
+})
+```
+
+`meta` es el mismo que el de `message` (`fromPubkey`, `sealed`, …), así que la app sabe de quién
+es antes de que llegue entero.
+
 ## Bytes que viajan como bytes (0.35.0+)
 
 Un mensaje puede llevar `Uint8Array` dentro (un archivo, una foto). El pilar lo manda **tal

@@ -146,6 +146,23 @@ test('si el token muere a mitad de uno que sí cabe en la cola, esa parte va por
   assert.deepEqual(a.sent[n].to_publickey, ['PK-B'])
 })
 
+test('mientras llega en partes avisa del progreso (incoming), y done justo antes del mensaje', async () => {
+  const { a, b, keyB, received, deliver } = await par()
+  const seen = []
+  b.on('incoming', (from, p, meta) => seen.push({ from, ...p, at: received.length, fromPubkey: meta.fromPubkey }))
+  await a.sendSealedTo('B', big(QUEUE_MAX_CHARS + 100), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
+  const n = a.sent.length
+  await deliver(a.sent)
+  assert.equal(received.length, 1)
+  assert.equal(seen.length, n, 'un aviso por parte')
+  assert.ok(seen.every((s) => s.from === 'A' && s.of === n && s.id === seen[0].id && s.fromPubkey === 'PK-A'))
+  assert.deepEqual(seen.map((s) => s.got), Array.from({ length: n }, (_, i) => i + 1))
+  const last = seen[n - 1]
+  assert.equal(last.done, true)
+  assert.equal(last.at, 0, 'el done llega antes que el mensaje')
+  assert.ok(seen.slice(0, -1).every((s) => !s.done && !s.failed))
+})
+
 test('una parte con forma mala se dice, no desaparece', async () => {
   const { b, keyB, errores } = await par()
   const { seal } = await import('../src/sealing.js')

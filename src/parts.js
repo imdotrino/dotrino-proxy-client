@@ -108,7 +108,7 @@ export const isPart = (o) => !!(o && typeof o === 'object' && o[PART_TAG])
  */
 
 export class Reassembler {
-  /** @param {{ onExpire?: (info: { id: string, parts: number, missing: number }) => void }} [opts] */
+  /** @param {{ onExpire?: (info: { id: string, parts: number, missing: number, sender: string }) => void }} [opts] */
   constructor ({ onExpire = () => {} } = {}) {
     /** @type {Map<string, PendingParts>} */
     this._open = new Map()
@@ -159,10 +159,21 @@ export class Reassembler {
     a.timer = setTimeout(() => {
       const missing = a.n - a.count
       this._drop(key)
-      this._onExpire({ id: p.id, parts: a.n, missing })
+      this._onExpire({ id: p.id, parts: a.n, missing, sender })
     }, RECV_IDLE_MS)
     a.timer.unref?.()
     return null
+  }
+
+  /**
+   * Cuántas partes van de un mensaje a medio rearmar (para enseñar «recibiendo…»); `null` si no
+   * hay ninguno abierto con ese id.
+   * @param {string} sender @param {string} id
+   * @returns {{ got: number, of: number } | null}
+   */
+  progress (sender, id) {
+    const a = this._open.get(`${sender}|${id}`)
+    return a ? { got: a.count, of: a.n } : null
   }
 
   /** @param {string} key */

@@ -120,6 +120,11 @@ export type ProxyEvent =
   | 'disconnect'
   | 'error'
   | 'message'
+  /**
+   * Un mensaje grande que llega en partes: `(from, { id, got, of, done?, failed? }, meta)` en cada
+   * parte. `done` justo antes de su `message`; `failed` si se quedó a medias o una parte no valía.
+   */
+  | 'incoming'
   | 'channel_joined'
   | 'channel_left'
   | 'peer_disconnected'
