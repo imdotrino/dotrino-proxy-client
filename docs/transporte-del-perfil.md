@@ -52,17 +52,18 @@ Se descartan las credenciales TURN fijas: cada aparato tendría una credencial q
 | `MAILBOX_ACCESS_KEY_ID`, `MAILBOX_SECRET_ACCESS_KEY` | llave con permiso solo sobre ese bucket |
 | `MAILBOX_TTL_HOURS` | cuánto vive un objeto; la bóveda lo usa en las URLs, y el bucket debe tener una regla de ciclo de vida igual o mayor |
 
-## 3. Quién emite: el aparato con el permiso `transport`
+## 3. Quién emite: cada aparato de la cuenta
 
 La bóveda cerrada no abre cajones (abrir pide la llave de recuperación, que solo existe con la
-bóveda abierta), así que no puede emitir nada. Decisión del dueño: *«a los que tienen el permiso
-de transporte se les hace sus sobres y listo»*.
+bóveda abierta), así que no puede emitir nada: cada aparato saca sus credenciales del cajón.
 
-- **Permiso `transport` del acta** (identity ≥ 0.141.0). Se asigna como cualquier otro. Su scope
-  es `vault:secrets:transport`. Emparejar no lo da: se concede a mano.
-- **La bóveda envuelve el cajón `transport` a los aparatos con el permiso** (vault ≥ 0.124.0,
-  `nsMembers` → `memberCanReadSecrets`). Al dar o quitar el permiso cambia el acta y el llavero
-  se rehace.
+- **Sin permiso: lo recibe todo aparato de la cuenta** (dueño, 2026-12-07; identity ≥ 0.144.0).
+  Del 2026-12-06 al 07 hubo un permiso `transport` que se concedía a mano; sobraba y salió (un acta
+  que lo lleve lo ignora). La única excepción es la llave de comunicación de la bóveda (`cn: vault`),
+  que no recibe cajones. El scope `vault:secrets:transport` lo trae todo miembro (`memberScopes`).
+- **La bóveda envuelve el cajón `transport` a todos los aparatos** (`memberCanReadSecrets`) y al
+  servirlo decide solo el acta: no le pide su scope al certificado (`drawerChainScope`, vaultd ≥
+  0.202.0), porque los emitidos antes no lo llevan y renovarlos pide la bóveda abierta.
 - **El aparato lo pide por `vault.secrets`**, el mismo mostrador que un servicio, con
   `publicOnly`: **las variables del cajón se guardan públicas**, para que pedirlas no haga sonar
   el teléfono.
@@ -92,15 +93,29 @@ de transporte se les hace sus sobres y listo»*.
 
 Para cuando no hay canal en vivo (el otro está apagado o detrás de un NAT sin TURN):
 
-1. El que envía ya tiene el sobre sellado para el destinatario (bytes cifrados extremo a extremo).
-2. Pide `transport.mailbox` a su bóveda, sube el sobre con el `PUT` firmado.
-3. Manda por el proxio un aviso sellado, pequeño: `{ t: '__dotrino_mailbox', get, sha256, size,
-   expires }`. El aviso entra en la cola offline de 24 h como cualquier mensaje pequeño.
-4. El destinatario baja el `GET`, comprueba el `sha256` y lo entrega a la app como si hubiera
-   llegado por el canal. La app no se entera de por dónde vino.
+1. **Una sola copia para todos los aparatos** (dueño, 2026-12-07: *«solo debería mandar la url del
+   paquete para que lo baje cada device»*). El que envía cifra el mensaje UNA vez con una llave
+   nueva (AES-256-GCM).
+2. Pide `transport.mailbox` a su bóveda y sube eso con el `PUT` firmado.
+3. A cada aparato le manda por el proxio un aviso pequeño, sellado para él:
+   `{ t: '__dotrino_mailbox', get, sha256, size, k, key, iv, expires }`. El aviso entra en la cola
+   offline de 24 h como cualquier mensaje pequeño. El sello dice quién envía; el `sha256`, que lo
+   bajado es lo subido; la `key`, cómo abrirlo.
+4. El destinatario baja el `GET`, comprueba el `sha256`, lo descifra y lo entrega a la app como si
+   hubiera llegado por el canal. La app no se entera de por dónde vino.
+5. **El bucket borra solo** (su regla de caducidad, igual o mayor que `MAILBOX_TTL_HOURS`). El
+   destinatario no borra nada (dueño, 2026-12-07).
 
 El almacén ve bytes cifrados, tamaño y horas. No ve el contenido ni quién es el destinatario.
-El destinatario no necesita tener nada configurado: baja del bucket del que envía.
+El destinatario no necesita tener nada configurado: baja del bucket del que envía. Desde
+proxy-client 0.56.0 y dotrino-native 0.58.0; antes se subía un sobre sellado por aparato.
+
+**Dirección decidida (dueño, 2026-12-07), sin hacer:** en todas las capas lo grande se PIDE al que
+lo envía. Se manda solo el aviso (qué es, tamaño, hash, llave, y dónde pedirlo), y el que recibe lo
+pide por el mejor camino que tenga: el canal directo, un túnel del que envía (por ejemplo un
+Cloudflare Quick Tunnel, gratis y sin cuenta, delante de un servidor efímero en un agente Node) o
+la URL del buzón. Así el buzón es un sitio más de donde pedir, no un caso aparte. Un navegador o un
+teléfono no puede servir: ahí sigue haciendo falta el buzón.
 
 ## 5. Sin camino: error claro
 
@@ -120,7 +135,7 @@ No hay repliegue al proxio.
   `getTurnCredentials` y el `enableTurn` que pedía al proxio.
 - Lo de hasta 768 KB sale ya por el mejor camino que haya. Lo de más espera al canal directo o
   al TURN (no puede ir por el proxio). Si no sale, va al buzón, y si no hay buzón, error de §5.
-- Lo que llega con `__dotrino_mailbox` se baja, se comprueba y se entrega como un mensaje más.
+- Lo que llega con `__dotrino_mailbox` se baja, se comprueba, se descifra con la llave del aviso y se entrega como un mensaje más.
 - El mismo contrato en Kotlin y Swift (`dotrino-native`).
 
 ## 7. El proxio
@@ -143,7 +158,7 @@ No hay repliegue al proxio.
 
 ## 9. Fases
 
-1. **Bóveda y permiso — hecha (2026-12-06):** permiso `transport` (identity 0.141.0), el cajón
+1. **Bóveda y permiso — hecha (2026-12-06; el permiso salió el 07, ver §3):** permiso `transport` (identity 0.141.0), el cajón
    se envuelve por permiso (vaultd 0.200.0 / vault 0.124.0), `identity.vaultTransport` (identity
    0.142.0) y `profileTransport.js` (proxy-client 0.52.0). Smoke: `dotrino-test`
    `smoke:profile-transport`. Falta: la extensión con el núcleo nuevo, y un apartado propio
@@ -169,7 +184,7 @@ No hay repliegue al proxio.
    llave de cifrado del enlace (`src/transport.js`) y se lo da a su conexión; `identityFromLink`
    expone `transport`. Subidos: terminal-agent 0.59.0, remote-desktop-agent 0.11.0, ia-agent 0.10.0,
    expenses-agent 0.3.0, content 0.8.0, sealers 0.12.0 (sin transporte: mensajes pequeños) y
-   social-bot 0.5.0. Cada máquina necesita el permiso `transport`. **Falta vaultd**: su llave de
+   social-bot 0.5.0. **Falta vaultd**: su llave de
    comunicación no tiene `encPub` en el acta a propósito (no se le envuelven cajones), así que la
    bóveda cerrada no puede abrir su propio cajón `transport`; pide una decisión del dueño. Sigue en
    proxy-client 0.47 mandando partes por el proxio, que no las ve. Tampoco bots (proxy-client

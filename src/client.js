@@ -913,10 +913,11 @@ export class WebSocketProxyClient {
         return null
       }))
       if (routes.some((r) => !r)) throw needsDirectOrConfig(m.len, m.bin)
-      for (const r of /** @type {Array<{ pk: string, token: string | null }>} */ (routes)) {
-        if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar })
-        else await this._sendViaMailbox(r.pk, payload, m, { peerEncPub, pilar, ...opts })
-      }
+      const ok = /** @type {Array<{ pk: string, token: string | null }>} */ (routes)
+      for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar })
+      // Los que van por el buzón comparten UNA subida: a cada uno solo le va el aviso.
+      const byMailbox = ok.filter((r) => !r.token).map((r) => r.pk)
+      if (byMailbox.length) await this._sendViaMailbox(byMailbox, m, { peerEncPub, pilar, ...opts })
       return
     }
     // Por pubkey todo va por el proxio: si no admite bytes, se dice antes de mandar nada. Y
@@ -1000,7 +1001,7 @@ export class WebSocketProxyClient {
         direct = true
         size = m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS
       } else if (tokens.length === 1 && peerPubkey && typeof this._transport?.mailbox === 'function') {
-        await this._sendViaMailbox(peerPubkey, payload, m, { peerEncPub, pilar })
+        await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar })
         return
       } else {
         throw needsDirectOrConfig(m.len, m.bin)
@@ -1682,9 +1683,7 @@ export class WebSocketProxyClient {
           return
         }
         const senderEncPub = (this._bySealing(env.k) && this.sealing?.senderOf?.(env.k)) || null
-        const m2 = this._mailboxMeta(from, meta, senderEncPub)
-        if (!m2) return
-        this._handOpened(from, opened, { ...m2, sealed: true, ...(senderEncPub ? { senderEncPub } : {}) })
+        this._handOpened(from, opened, { ...meta, sealed: true, ...(senderEncPub ? { senderEncPub } : {}) })
         return
       }
       payload = env
@@ -1699,9 +1698,7 @@ export class WebSocketProxyClient {
         // Quién selló (la llave de cifrado), si el sobre lo dice: es lo que autentica al
         // remitente, porque solo quien tiene esa privada pudo armarlo.
         const senderEncPub = (this._bySealing(payload) && this.sealing?.senderOf?.(payload)) || null
-        const m2 = this._mailboxMeta(from, meta, senderEncPub)
-        if (!m2) return
-        this._handOpened(from, opened, { ...m2, sealed: true, ...(senderEncPub ? { senderEncPub } : {}) })
+        this._handOpened(from, opened, { ...meta, sealed: true, ...(senderEncPub ? { senderEncPub } : {}) })
       } catch (e) {
         // Sealed to somebody else, or tampered with. Staying quiet is the point.
         this._emit('error', { type: 'undecipherable', from, error: e })
@@ -1709,8 +1706,8 @@ export class WebSocketProxyClient {
       return
     }
 
-    if (this.requireSealed || meta.viaMailbox) {
-      this._emit('error', { type: 'unsealed', reason: meta.viaMailbox ? 'mailbox_plaintext' : 'plaintext_rejected', from })
+    if (this.requireSealed) {
+      this._emit('error', { type: 'unsealed', reason: 'plaintext_rejected', from })
       return
     }
     // En claro también se rearma (0.49.0): lo que la app cifró por su cuenta llega en partes.
@@ -1994,51 +1991,36 @@ export class WebSocketProxyClient {
   }
 
   /**
-   * POR EL BUZÓN DEL PERFIL (mailbox.js): el mensaje entero, sellado, al bucket; y por el proxio
-   * solo el aviso, que es pequeño y puede esperar en la cola.
-   * @param {string} pk
-   * @param {any} payload
+   * POR EL BUZÓN DEL PERFIL (mailbox.js): el mensaje se cifra con una llave nueva y se sube UNA
+   * vez; a cada destinatario le va por el proxio un aviso sellado para él (URL, llave y hash).
+   * @param {string[]} pks
    * @param {Measured} m
    * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
    */
-  async _sendViaMailbox (pk, payload, m, { peerEncPub, pilar = false, ...opts } = {}) {
+  async _sendViaMailbox (pks, m, { peerEncPub, pilar = false, ...opts } = {}) {
     const transport = this._transport
     if (typeof transport?.mailbox !== 'function') throw needsDirectOrConfig(m.len, m.bin)
-    const encPub = peerEncPub || await this.encPubOf(pk)
-    const seal = await this._sealerFor(m.bin, encPub, pk, pilar)
-    const envelope = await seal(m.bin ? m.whole : payload)
-    const notice = await postToMailbox(/** @type {any} */ (transport), envelope, { fetchImpl: this._fetch })
-    await this.sendSealed([pk], notice, { peerEncPub: encPub, pilar, ...opts })
+    const notice = await postToMailbox(/** @type {any} */ (transport), m.whole, { fetchImpl: this._fetch })
+    await this.sendSealed(pks, notice, { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts })
   }
+
 
   /**
    * Llegó un aviso del buzón: se baja, se comprueba y se entrega como si hubiera llegado por el
-   * canal. Lo de dentro tiene que venir sellado por la MISMA llave que selló el aviso.
+   * canal. El aviso llegó sellado: dice quién envía, y trae el hash y la llave de lo bajado.
    * @param {string} from @param {any} notice @param {MessageMeta} meta
    */
   async _fetchMailbox (from, notice, meta) {
     let payload
-    try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch }) } catch (e) {
+    try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack }) } catch (e) {
       this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'mailbox-failed', error: e })
       return
     }
-    await this._deliver(from, payload, { ...meta, viaMailbox: true, mailboxSender: meta.senderEncPub || null })
+    // Lo autentica el aviso, que llegó sellado: el hash y la llave venían dentro.
+    this._handOpened(from, payload, { ...meta, viaMailbox: true })
   }
 
-  /**
-   * Lo que vino del buzón: ¿lo selló quien selló el aviso? Si no, se descarta y se dice.
-   * @param {string} from @param {MessageMeta} meta @param {string | null} senderEncPub
-   * @returns {MessageMeta | null}  el meta limpio, o null si no cuadra
-   */
-  _mailboxMeta (from, meta, senderEncPub) {
-    if (!meta.viaMailbox) return meta
-    const { mailboxSender, ...clean } = meta
-    if ((mailboxSender || null) !== (senderEncPub || null)) {
-      this._emit('error', { type: 'mailbox_sender_mismatch', from, code: 'mailbox-sender-mismatch' })
-      return null
-    }
-    return clean
-  }
+
 
   /**
    * Consultar la config de Web Push del proxy.

@@ -227,10 +227,10 @@ test('with the browser vault: only the message key goes through it, once per mes
   assert.equal(received[0].meta.senderEncPub, vaultA.encPub)
 })
 
-test('the mailbox: what is inside must be sealed by whoever sealed the notice', async () => {
+test('the mailbox: one upload for every device, and a sealed notice with the key for each', async () => {
   const vaultA = await fakeVault()
   const vaultB = await fakeVault()
-  const vaultC = await fakeVault()
+  const vaultB2 = await fakeVault()
   const ident = (v) => ({
     getEncryptionPubkey: async () => v.encPub,
     encrypt: (r, pt) => v.encrypt(r, pt),
@@ -238,26 +238,35 @@ test('the mailbox: what is inside must be sealed by whoever sealed the notice', 
   })
   const { a, b, received, errors, deliver } = await pairOfClients({ sealingA: identitySealing(ident(vaultA)), sealingB: identitySealing(ident(vaultB)) })
   const box = fakeBucket()
+  a.setTransport({ mailbox: box.mailbox })
+  a._fetch = box.fetchImpl
   b._fetch = box.fetchImpl
-  // C sella algo para B y A manda el aviso como si fuera suyo.
-  const c = new WebSocketProxyClient({ url: 'wss://x', enableWebRTC: false, requireSealed: true, sealing: identitySealing(ident(vaultC)) })
-  const payload = { file: { data: fileBytes(1000) } }
-  const sealC = await c._sealerFor(true, vaultB.encPub, 'PK-B', false)
-  const envelope = await sealC(c._measure(payload).whole)
-  const notice = await postToMailbox({ mailbox: box.mailbox }, envelope, { fetchImpl: box.fetchImpl })
-  await a.sendSealedTo('B', notice, { peerPubkey: 'PK-B', peerEncPub: vaultB.encPub })
+  a.locate = async () => null
+  a.encPubOf = async (pk) => (pk === 'PK-B' ? vaultB.encPub : vaultB2.encPub)
+  const payload = { file: { data: fileBytes(PROXY_PART_BYTES * 2) } }
+  await a.sendSealed(['PK-B', 'PK-B2'], payload)
+  assert.equal(box.bucket.size, 1, 'the file goes up once')
+  assert.equal(a.sent.length, 2, 'one small notice per device')
+  for (const f of a.sent) assert.ok(String(f.message).length < 4096)
+  const [blob] = box.bucket.values()
+  assert.ok(!new TextDecoder().decode(blob).includes('xxxxxxxx'))
+  await deliver(a.sent.filter((f) => f.to_publickey[0] === 'PK-B'))
+  assert.deepEqual(errors, [])
+  assert.deepEqual(received[0]?.payload.file.data, payload.file.data)
+  assert.equal(received[0].meta.senderEncPub, vaultA.encPub, 'the sealed notice says who sent it')
+  assert.equal(received[0].meta.viaMailbox, true)
+})
+
+test('the mailbox: a notice with another key does not open what was uploaded', async () => {
+  const { a, b, keyB, received, errors, deliver } = await pairOfClients()
+  const box = fakeBucket()
+  b._fetch = box.fetchImpl
+  const notice = await postToMailbox({ mailbox: box.mailbox }, a._measure({ file: { data: fileBytes(1000) } }).whole, { fetchImpl: box.fetchImpl })
+  notice.key = btoa(String.fromCharCode(...new Uint8Array(32)))
+  await a.sendSealedTo('B', notice, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
   await deliver(a.sent)
   assert.equal(received.length, 0)
-  assert.equal(errors[0]?.code, 'mailbox-sender-mismatch')
-
-  // Y el mismo camino con el sobre de A sí entra.
-  a.sent = []
-  const sealA = await a._sealerFor(true, vaultB.encPub, 'PK-B', false)
-  const okNotice = await postToMailbox({ mailbox: box.mailbox }, await sealA(a._measure(payload).whole), { fetchImpl: box.fetchImpl })
-  await a.sendSealedTo('B', okNotice, { peerPubkey: 'PK-B', peerEncPub: vaultB.encPub })
-  await deliver(a.sent)
-  assert.deepEqual(received[0]?.payload.file.data, payload.file.data)
-  assert.equal(received[0].meta.senderEncPub, vaultA.encPub)
+  assert.equal(errors[0]?.code, 'mailbox-bad-content')
 })
 
 test('a part changed on the way does not open, and it is reported', async () => {

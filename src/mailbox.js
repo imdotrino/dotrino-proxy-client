@@ -1,13 +1,15 @@
 /**
  * EL BUZÓN DEL PERFIL (docs/transporte-del-perfil.md §4).
  *
- * Para lo que pasa de una parte (768 KB) cuando no hay canal directo con la otra punta: el que
- * envía sella el mensaje entero para el destinatario, lo sube a SU bucket con una URL firmada
- * (`identity.vaultTransport('mailbox')`) y le manda por el proxio un aviso sellado y pequeño. El
- * destinatario baja el sobre, comprueba el hash y lo abre como si hubiera llegado por el canal.
+ * Para lo que pasa de una parte (768 KB) cuando no hay canal directo con la otra punta. El archivo
+ * se sube UNA VEZ, aunque vaya a varios aparatos (dueño, 2026-12-07: «solo debería mandar la url
+ * del paquete para que lo baje cada device»): se cifra con una llave nueva (AES-256-GCM), se sube
+ * a SU bucket con una URL firmada (`identity.vaultTransport('mailbox')`), y a cada aparato le va
+ * por el proxio un aviso pequeño y SELLADO para él con la URL, la llave y el hash. El aviso sellado
+ * dice quién envía; el hash, que lo bajado es lo que se subió.
  *
- * El almacén ve bytes cifrados, tamaño y horas. El destinatario no necesita tener nada
- * configurado: baja del bucket del que envía.
+ * El almacén ve bytes cifrados, tamaño y horas. El destinatario no necesita tener nada configurado:
+ * baja del bucket del que envía. El bucket borra solo (su regla de caducidad), nadie más.
  */
 import { errorWithCode } from './errors.js'
 
@@ -35,54 +37,62 @@ export async function sha256Hex (bytes) {
   return Array.from(d, (x) => x.toString(16).padStart(2, '0')).join('')
 }
 
-/**
- * El sobre, como bytes para el bucket.
- * @param {any} envelope  sobre binario (Uint8Array) o sobre JSON
- * @returns {{ bytes: Uint8Array, k: 'bin' | 'json' }}
- */
-export function envelopeBytes (envelope) {
-  if (envelope instanceof Uint8Array) return { bytes: envelope, k: 'bin' }
-  return { bytes: enc.encode(JSON.stringify(envelope)), k: 'json' }
-}
+/** @param {Uint8Array} b */
+const toB64 = (b) => { let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s) }
+/** @param {string} s */
+const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
 
 /**
- * Sube el sobre y devuelve el aviso que va por el proxio.
+ * Cifra el mensaje con una llave nueva, lo sube una vez y devuelve el aviso (sin sellar: lo sella
+ * el cliente para cada destinatario).
  * @param {{ mailbox: () => Promise<{ put: string, get: string, expires: number }> }} transport
- * @param {any} envelope
+ * @param {Uint8Array | string} whole  el mensaje medido: bytes empaquetados (`bin`) o su JSON
  * @param {{ fetchImpl?: typeof fetch }} [opts]
  */
-export async function postToMailbox (transport, envelope, { fetchImpl = globalThis.fetch } = {}) {
-  const { bytes, k } = envelopeBytes(envelope)
+export async function postToMailbox (transport, whole, { fetchImpl = globalThis.fetch } = {}) {
+  const k = whole instanceof Uint8Array ? 'bin' : 'json'
+  const plain = whole instanceof Uint8Array ? whole : enc.encode(whole)
   const box = await transport.mailbox()
   if (!box || typeof box.put !== 'string' || typeof box.get !== 'string') {
     throw errorWithCode('mailbox: the transport gave no upload URL', 'mailbox-bad-urls')
   }
+  const raw = globalThis.crypto.getRandomValues(new Uint8Array(32))
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12))
+  const key = await globalThis.crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt'])
+  const bytes = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, /** @type {BufferSource} */ (plain)))
   const res = await fetchImpl(box.put, { method: 'PUT', body: /** @type {BodyInit} */ (/** @type {unknown} */ (bytes)) })
   if (!res.ok) throw errorWithCode(`mailbox: the upload failed (${res.status})`, 'mailbox-upload-failed')
-  return { t: MAILBOX_TAG, get: box.get, sha256: await sha256Hex(bytes), size: bytes.length, k, expires: box.expires }
+  return { t: MAILBOX_TAG, get: box.get, sha256: await sha256Hex(bytes), size: bytes.length, k, key: toB64(raw), iv: toB64(iv), expires: box.expires }
 }
 
 /** @param {any} o */
 export const isMailboxNotice = (o) => !!(o && typeof o === 'object' && o.t === MAILBOX_TAG)
 
 /**
- * Baja lo que dice el aviso y lo devuelve como llegaría por el canal: un sobre binario o el
- * sobre JSON. Se para si algo no cuadra (URL, tamaño, hash): nada de entregar a medias.
+ * Baja lo que dice el aviso, lo comprueba y lo descifra: devuelve el mensaje como lo mandó la app.
+ * Se para si algo no cuadra (URL, tamaño, hash, llave): nada de entregar a medias.
  * @param {any} notice
- * @param {{ fetchImpl?: typeof fetch }} [opts]
+ * @param {{ fetchImpl?: typeof fetch, unpack: (b: Uint8Array) => any }} opts
  */
-export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch } = {}) {
-  const { get, sha256, size, k } = notice || {}
+export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, unpack }) {
+  const { get, sha256, size, k, key, iv } = notice || {}
   let url
   try { url = new URL(get) } catch { url = null }
   if (!url || url.protocol !== 'https:') throw errorWithCode('mailbox: the notice has no https URL', 'mailbox-bad-notice')
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) throw errorWithCode('mailbox: the notice has no sha256', 'mailbox-bad-notice')
   if (!Number.isInteger(size) || size <= 0 || size > MAILBOX_MAX_BYTES) throw errorWithCode('mailbox: the notice has a bad size', 'mailbox-bad-notice')
   if (k !== 'bin' && k !== 'json') throw errorWithCode('mailbox: the notice has a bad kind', 'mailbox-bad-notice')
+  let raw, nonce
+  try { raw = fromB64(key); nonce = fromB64(iv) } catch { raw = null; nonce = null }
+  if (!raw || raw.length !== 32 || !nonce || nonce.length !== 12) throw errorWithCode('mailbox: the notice has a bad key', 'mailbox-bad-notice')
   const res = await fetchImpl(url.href)
   if (!res.ok) throw errorWithCode(`mailbox: the download failed (${res.status})`, 'mailbox-fetch-failed')
   const bytes = new Uint8Array(await res.arrayBuffer())
   if (bytes.length !== size) throw errorWithCode(`mailbox: got ${bytes.length} bytes, the notice said ${size}`, 'mailbox-bad-content')
   if (await sha256Hex(bytes) !== sha256) throw errorWithCode('mailbox: the hash does not match', 'mailbox-bad-content')
-  return k === 'bin' ? bytes : JSON.parse(dec.decode(bytes))
+  const ck = await globalThis.crypto.subtle.importKey('raw', /** @type {BufferSource} */ (raw), 'AES-GCM', false, ['decrypt'])
+  let plain
+  try { plain = new Uint8Array(await globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv: /** @type {BufferSource} */ (nonce) }, ck, /** @type {BufferSource} */ (bytes))) }
+  catch { throw errorWithCode('mailbox: the content does not open with the notice key', 'mailbox-bad-content') }
+  return k === 'bin' ? unpack(plain) : JSON.parse(dec.decode(plain))
 }

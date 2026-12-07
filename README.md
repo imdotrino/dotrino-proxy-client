@@ -198,7 +198,7 @@ tiempo**: esta lista es por donde se sabrá quién ya puede.
 ## TURN del perfil (0.53.0+)
 
 **No hay TURN público** (dueño, 2026-12-06). El TURN es del perfil: va en el cajón `transport` de
-su bóveda (Cloudflare o coturn) y lo usan los aparatos con el permiso `transport`. El cliente lo
+su bóveda (Cloudflare o coturn) y lo usan todos los aparatos de la cuenta. El cliente lo
 pide al transporte del perfil al identificarse (o al recibir `setTransport()`), lo pone junto a los
 STUN y lo renueva un minuto antes de que caduque. Afecta a las conexiones P2P **nuevas**.
 
