@@ -110,7 +110,12 @@ El almacén ve bytes cifrados, tamaño y horas. No ve el contenido ni quién es 
 El destinatario no necesita tener nada configurado: baja del bucket del que envía. Desde
 proxy-client 0.56.0 y dotrino-native 0.58.0; antes se subía un sobre sellado por aparato.
 
-**Dirección decidida (dueño, 2026-12-07), sin hacer:** en todas las capas lo grande se PIDE al que
+**El servidor propio (remote-agent 0.49.0):** con `TUNNEL_PROVIDER` (`cloudflare` o `ngrok` +
+`NGROK_AUTHTOKEN`) en el cajón, un agente Node da como buzón un servidor suyo detrás de un túnel en
+vez del bucket. El pilar no cambia: llama a `transport.mailbox()` igual. Diseño y lo que falta (que
+otros aparatos suban a ese servidor): `dotrino-content/docs/DISENO.md` §17.
+
+**Dirección decidida (dueño, 2026-12-07), a medias:** en todas las capas lo grande se PIDE al que
 lo envía. Se manda solo el aviso (qué es, tamaño, hash, llave, y dónde pedirlo), y el que recibe lo
 pide por el mejor camino que tenga: el canal directo, un túnel del que envía (por ejemplo un
 Cloudflare Quick Tunnel, gratis y sin cuenta, delante de un servidor efímero en un agente Node) o
