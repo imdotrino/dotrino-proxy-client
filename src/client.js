@@ -1976,12 +1976,13 @@ export class WebSocketProxyClient {
    */
   async _waitDirect (token, ms = DIRECT_WAIT_MS) {
     if (this._directFor(token)) return true
-    if (!this._rtc && !this._ble?.available) return false
+    // SIN `RTCPeerConnection` NO HAY A QUÉ ESPERAR (un service worker, un Node sin
+    // `@dotrino/webrtc`): WebRTC sigue encendido (regla dura 2026-12-08) pero aquí no puede
+    // negociar, y esperar 10 s a un canal que no va a abrirse solo retrasaba el siguiente escalón.
+    const rtc = this._rtc && (await this._prepareWebRTC().then(() => resolvePeerConnection()).catch(() => null)) ? this._rtc : null
+    if (!rtc && !this._ble?.available) return false
     if (this._ble?.available && !this._ble.isOpen(token)) this._ble.upgrade(token)
-    const rtc = this._rtc
-    if (rtc && !rtc.isOpen(token)) {
-      Promise.resolve().then(() => this._prepareWebRTC()).then(() => rtc.connect(token)).catch(() => {})
-    }
+    if (rtc && !rtc.isOpen(token)) rtc.connect(token).catch(() => {})
     const end = Date.now() + ms
     while (Date.now() < end) {
       if (this._directFor(token)) return true
