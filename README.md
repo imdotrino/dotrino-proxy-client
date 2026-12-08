@@ -102,10 +102,12 @@ La regla (dueño, 2026-12-06, [`docs/transporte-del-perfil.md`](./docs/transport
 
 1. Si el otro está conectado, se abre el canal directo y se espera hasta 10 s (WebRTC, también por
    el TURN del perfil, y Bluetooth). Lo pequeño nunca espera: solo lo que no tiene otro camino.
-2. Si no hay canal directo y el perfil tiene **buzón**, el mensaje entero va sellado al bucket con
-   una URL firmada, y por el proxio solo un aviso pequeño y sellado (`__dotrino_mailbox`, que
-   puede esperar en la cola). El destinatario lo baja, comprueba el sha256, y lo de dentro tiene
-   que venir sellado por la misma llave que el aviso. Llega con `meta.viaMailbox: true`.
+2. Si no hay canal directo y el perfil tiene **buzón**, el mensaje se cifra una vez con una llave
+   nueva y sube una vez al bucket con una URL firmada; por el proxio, a cada aparato, solo un aviso
+   pequeño y sellado (`__dotrino_mailbox`, que puede esperar en la cola) con la URL, el sha256 y la
+   llave. El destinatario lo baja, comprueba tamaño y hash, y lo descifra. Llega con
+   `meta.viaMailbox: true`. Mientras baja emite `incoming` (0.57.0), como las partes, con
+   `got`/`of` en bloques de 64 KiB: la app enseña el mismo «recibiendo… %».
 3. Si no hay ninguno, falla con `needs-direct-or-config`, y el mensaje dice que en la misma red
    (WebRTC directo) sí funciona. Las apps lo traducen.
 

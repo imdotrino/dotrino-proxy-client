@@ -5,7 +5,7 @@ import { WebRTCManager, RTC_TAG, DEFAULT_ICE_SERVERS, loadNodePeerConnection, re
 import { BluetoothManager } from './ble/manager.js'
 import { BLE_TAG } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
-import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig } from './mailbox.js'
+import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
@@ -2011,11 +2011,27 @@ export class WebSocketProxyClient {
    * @param {string} from @param {any} notice @param {MessageMeta} meta
    */
   async _fetchMailbox (from, notice, meta) {
+    // LO QUE BAJA TAMBIÉN SE CUENTA (`incoming`), igual que las partes: sin esto, un archivo que
+    // venía por el buzón no enseñaba ningún «recibiendo…» hasta llegar entero. En bloques de
+    // 64 KiB (MAILBOX_PROGRESS_BLOCK) y no en bytes; el id sale del hash del aviso.
+    const id = `mb-${String(notice.sha256 || '').slice(0, 16)}`
+    const blocks = (/** @type {number} */ n) => Math.ceil(n / MAILBOX_PROGRESS_BLOCK)
+    const of = blocks(Number(notice.size) || 0) || 1
+    let last = -1
+    const progress = (/** @type {number} */ got) => {
+      const b = Math.min(blocks(got), of)
+      if (b === last || b === of) return
+      last = b
+      this._emit('incoming', from, { id, got: b, of }, meta)
+    }
+    progress(0)
     let payload
-    try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack }) } catch (e) {
+    try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack, onProgress: progress }) } catch (e) {
+      this._emit('incoming', from, { id, got: Math.max(last, 0), of, failed: true }, meta)
       this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'mailbox-failed', error: e })
       return
     }
+    this._emit('incoming', from, { id, got: of, of, done: true }, meta)
     // Lo autentica el aviso, que llegó sellado: el hash y la llave venían dentro.
     this._handOpened(from, payload, { ...meta, viaMailbox: true })
   }

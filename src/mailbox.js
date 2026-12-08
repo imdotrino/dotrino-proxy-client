@@ -16,6 +16,11 @@ import { errorWithCode } from './errors.js'
 export const MAILBOX_TAG = '__dotrino_mailbox'
 /** Lo más que se acepta bajar de un buzón (lo mismo que se acepta rearmar en partes). */
 export const MAILBOX_MAX_BYTES = 512 * 1024 * 1024
+/**
+ * El progreso de la bajada se cuenta en bloques de 64 KiB, no en bytes: así `got * 100` no
+ * desborda un Int de 32 bits en Kotlin/Swift con 512 MB, y la app lo pinta igual que las partes.
+ */
+export const MAILBOX_PROGRESS_BLOCK = 64 * 1024
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -71,10 +76,11 @@ export const isMailboxNotice = (o) => !!(o && typeof o === 'object' && o.t === M
 /**
  * Baja lo que dice el aviso, lo comprueba y lo descifra: devuelve el mensaje como lo mandó la app.
  * Se para si algo no cuadra (URL, tamaño, hash, llave): nada de entregar a medias.
+ * `onProgress(got, of)` va diciendo los bytes bajados (para el «recibiendo…» de la app).
  * @param {any} notice
- * @param {{ fetchImpl?: typeof fetch, unpack: (b: Uint8Array) => any }} opts
+ * @param {{ fetchImpl?: typeof fetch, unpack: (b: Uint8Array) => any, onProgress?: (got: number, of: number) => void }} opts
  */
-export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, unpack }) {
+export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, unpack, onProgress }) {
   const { get, sha256, size, k, key, iv } = notice || {}
   let url
   try { url = new URL(get) } catch { url = null }
@@ -87,7 +93,7 @@ export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, 
   if (!raw || raw.length !== 32 || !nonce || nonce.length !== 12) throw errorWithCode('mailbox: the notice has a bad key', 'mailbox-bad-notice')
   const res = await fetchImpl(url.href)
   if (!res.ok) throw errorWithCode(`mailbox: the download failed (${res.status})`, 'mailbox-fetch-failed')
-  const bytes = new Uint8Array(await res.arrayBuffer())
+  const bytes = await readBody(res, size, onProgress)
   if (bytes.length !== size) throw errorWithCode(`mailbox: got ${bytes.length} bytes, the notice said ${size}`, 'mailbox-bad-content')
   if (await sha256Hex(bytes) !== sha256) throw errorWithCode('mailbox: the hash does not match', 'mailbox-bad-content')
   const ck = await globalThis.crypto.subtle.importKey('raw', /** @type {BufferSource} */ (raw), 'AES-GCM', false, ['decrypt'])
@@ -95,4 +101,33 @@ export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, 
   try { plain = new Uint8Array(await globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv: /** @type {BufferSource} */ (nonce) }, ck, /** @type {BufferSource} */ (bytes))) }
   catch { throw errorWithCode('mailbox: the content does not open with the notice key', 'mailbox-bad-content') }
   return k === 'bin' ? unpack(plain) : JSON.parse(dec.decode(plain))
+}
+
+/**
+ * El cuerpo entero, contando lo que llega. Con `body` (fetch del navegador y de Node) se lee por
+ * trozos; sin él (un fetch de prueba), de una vez. Pasar de `size` es un error, no se sigue leyendo.
+ * @param {any} res @param {number} size @param {((got: number, of: number) => void) | undefined} onProgress
+ * @returns {Promise<Uint8Array>}
+ */
+async function readBody (res, size, onProgress) {
+  const reader = res.body?.getReader?.()
+  if (!reader) {
+    const whole = new Uint8Array(await res.arrayBuffer())
+    onProgress?.(whole.length, size)
+    return whole
+  }
+  const out = new Uint8Array(size)
+  let got = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (got + value.length > size) {
+      reader.cancel().catch(() => {})
+      throw errorWithCode(`mailbox: got more than the ${size} bytes the notice said`, 'mailbox-bad-content')
+    }
+    out.set(value, got)
+    got += value.length
+    onProgress?.(got, size)
+  }
+  return got === size ? out : out.subarray(0, got)
 }

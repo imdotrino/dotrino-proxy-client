@@ -132,6 +132,7 @@ export type ProxyEvent =
   /**
    * Un mensaje grande que llega en partes: `(from, { id, got, of, done?, failed? }, meta)` en cada
    * parte. `done` justo antes de su `message`; `failed` si se quedó a medias o una parte no valía.
+   * Lo que llega por el buzón del perfil también (0.57.0): `got`/`of` en bloques de 64 KiB bajados.
    */
   | 'incoming'
   | 'channel_joined'

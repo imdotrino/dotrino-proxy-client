@@ -145,6 +145,53 @@ test('sin canal directo y con buzón: el sobre entero al bucket, y por el proxio
   assert.equal(received[0].meta.mailboxSender, undefined, 'lo interno no sube a la app')
 })
 
+test('buzón: lo que baja se cuenta con incoming, de 0 a done, en bloques de 64 KiB', async () => {
+  const { a, b, keyB, received, deliver } = await par()
+  withMailbox(a, b)
+  /** @type {any[]} */
+  const seen = []
+  b.on('incoming', (_from, p) => seen.push(p))
+  await a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 3), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
+  await deliver(a.sent)
+  assert.equal(received.length, 1)
+  assert.ok(seen.length >= 2, 'al menos el arranque y el final')
+  assert.equal(seen[0].got, 0)
+  assert.ok(seen[0].of > 1)
+  const last = seen[seen.length - 1]
+  assert.equal(last.done, true)
+  assert.equal(last.got, last.of)
+  assert.ok(seen.every((p) => p.id === seen[0].id && /^mb-[0-9a-f]{16}$/.test(p.id)))
+})
+
+test('buzón: si la bajada falla, incoming lo dice con failed', async () => {
+  const { a, b, keyB, deliver } = await par()
+  withMailbox(a, b, { tamper: true })
+  /** @type {any[]} */
+  const seen = []
+  b.on('incoming', (_from, p) => seen.push(p))
+  await a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 2), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
+  await deliver(a.sent)
+  assert.equal(seen[seen.length - 1].failed, true)
+})
+
+test('buzón: con body por trozos, el progreso sube por cada trozo', async () => {
+  const { fetchFromMailbox } = await import('../src/mailbox.js')
+  const plain = new Uint8Array(300 * 1024).fill(7)
+  const key = crypto.getRandomValues(new Uint8Array(32)); const iv = crypto.getRandomValues(new Uint8Array(12))
+  const ck = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt'])
+  const bytes = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, ck, plain))
+  const hex = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (x) => x.toString(16).padStart(2, '0')).join('')
+  const b64 = (u) => btoa(String.fromCharCode(...u))
+  const chunks = []; for (let i = 0; i < bytes.length; i += 100 * 1024) chunks.push(bytes.subarray(i, i + 100 * 1024))
+  const body = new ReadableStream({ start (c) { for (const ch of chunks) c.enqueue(ch); c.close() } })
+  const ticks = []
+  const out = await fetchFromMailbox({ get: 'https://box.example/x', sha256: hex, size: bytes.length, k: 'bin', key: b64(key), iv: b64(iv) },
+    { fetchImpl: async () => ({ ok: true, status: 200, body }), unpack: (u) => u, onProgress: (g, o) => ticks.push([g, o]) })
+  assert.equal(out.length, plain.length)
+  assert.equal(ticks.length, chunks.length)
+  assert.deepEqual(ticks[ticks.length - 1], [bytes.length, bytes.length])
+})
+
 test('buzón: si lo bajado no cuadra con el hash, no se entrega y se dice', async () => {
   const { a, b, keyB, received, errores, deliver } = await par()
   withMailbox(a, b, { tamper: true })
