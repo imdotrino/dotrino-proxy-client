@@ -71,12 +71,13 @@ aparato de Dotrino» y nada más. Se anuncia mientras el escalón está encendid
 que permite reconocer en el aire a quien se negoció por el proxio, y no sirve para nada más.
 
 **`beacon`:** lo que el aparato anuncia a propósito, legible sin estar conectado al proxio.
-Como mucho 512 bytes. Dos usos hoy:
+Como mucho 512 bytes. Tres usos hoy:
 
 | `kind` | `data` | Quién lo pone |
 |---|---|---|
 | `pair` | la invitación de emparejar (`c…`, `dotrino-vault/docs/pairing-protocol.md` §1.5) | la bóveda, solo con la ventana de «Emparejar» abierta |
 | `contact` | la tarjeta pública de contacto (abajo) | la pantalla de añadir amigo, solo mientras está abierta |
+| `songbook` | la misma tarjeta de contacto, de quien quiere recibir canciones | «Recibir» del cancionero, solo mientras está abierta (`dotrino-songbook/docs/compartir.md`) |
 
 **La tarjeta de contacto** es el mismo fragmento que el enlace `#to=` del messenger:
 

@@ -1,8 +1,8 @@
 # La red local: anunciar y descubrir por mDNS
 
 > Desde la 0.43.0. Es el `beacon` del Bluetooth (`bluetooth.md` §3 y §6) por otro medio: lo que se
-> anuncia es lo mismo (`{kind, data}`) y sirve para lo mismo (la invitación de emparejar y la
-> tarjeta de contacto). Lo cumplen igual JS (`src/lan/mdns.js`), Kotlin y Swift (`dotrino-native`).
+> anuncia es lo mismo (`{kind, data}`) y sirve para lo mismo (la invitación de emparejar, la
+> tarjeta de contacto y la de «Recibir» del cancionero). Lo cumplen igual JS (`src/lan/mdns.js`), Kotlin y Swift (`dotrino-native`).
 
 Es solo para **anunciar y descubrir**. El canal no va por aquí: en la misma red, WebRTC ya sale
 directo (escalón 2), y por eso no se abre ningún puerto.
