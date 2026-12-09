@@ -146,8 +146,13 @@ formato de paquete que las señales, en el puerto 47769 del mismo grupo.
   `hi` a su dirección. Desde ahí, todo es unicast.
 - `stop()` deja terminar lo que se está mandando: la bóveda cierra la invitación justo al contestar
   el alta, y cerrar en seco cortaba el certificado a medias.
+- **Acuse y reenvío (0.60.1).** UDP pierde y desordena paquetes cuando la máquina va cargada. Cada
+  mensaje lleva acuse; sin él, se manda entero otra vez (hasta 8 veces, con espera creciente), y el
+  que recibe junta los trozos y no entrega dos veces. Los paquetes se atienden en orden, y el
+  antirrepetición acepta un `n` desordenado que no se vio (ventana de 4096). Sin esto, un trozo
+  perdido dejaba el alta esperando hasta el plazo: lo destapó la suite del vault en la forja.
 - `@dotrino/vault`: la bóveda abre el canal al anunciar la invitación; `enrollWithVault` busca a la
-  bóveda 3 s en la red local antes de ir por el proxio. Sin proxio, la bóveda sigue arrancando y
+  bóveda 1,5 s en la red local antes de ir por el proxio. Sin proxio, la bóveda sigue arrancando y
   sirviendo, y vuelve a marcar.
 
 Probado en `dotrino-test` (`smoke:lan-pairing`): bóveda y aparato en cajas distintas, con el proxio

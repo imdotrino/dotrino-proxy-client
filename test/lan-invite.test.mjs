@@ -9,7 +9,7 @@ import { LanInvite } from '../src/lan/invite.js'
 import { WebSocketProxyClient } from '../src/client.js'
 
 /** Una red: cada socket tiene una IP; multicast llega a todos los del grupo (también a uno mismo). */
-function fakeNet () {
+function fakeNet ({ drop = () => false, delay = () => 0 } = {}) {
   const socks = []
   const wire = []
   let ip = 10
@@ -32,7 +32,10 @@ function fakeNet () {
           wire.push(copy)
           for (const t of socks) {
             if (t.port !== port) continue
-            if (t.groups.has(addr) || t.address === addr) handlers === null || setImmediate(() => t.deliver(copy, { address: s.address, port: s.port }))
+            if (!(t.groups.has(addr) || t.address === addr) || drop(copy)) continue
+            const d = delay()
+            const go = () => t.deliver(copy, { address: s.address, port: s.port })
+            d ? setTimeout(go, d) : setImmediate(go)
           }
           cb && cb()
         },
@@ -120,4 +123,26 @@ test('cerrar el canal justo después de contestar no corta la respuesta (el alta
   await until(() => atGuest.length === 1)
   assert.equal(atGuest[0].acta.length, 9000)
   guest.stop()
+})
+
+test('una red que pierde y desordena paquetes: el mensaje llega entero y una sola vez (acuse y reenvío)', async () => {
+  let k = 0
+  // Se pierde uno de cada tres paquetes, y llegan con retrasos distintos (desordenados).
+  const net = fakeNet({ drop: () => (++k % 3) === 0, delay: () => Math.floor(Math.random() * 15) })
+  const atHost = []
+  const atGuest = []
+  const host = new LanInvite({ secret: 'sn-pierde', role: 'host', dgram: net.dgram, os: net.os, onMessage: (f, p) => { atHost.push(p); host.send(f, { type: 'vault.enrolled', acta: 'b'.repeat(12000) }) } })
+  await host.start()
+  const guest = new LanInvite({ secret: 'sn-pierde', role: 'guest', dgram: net.dgram, os: net.os, onMessage: (f, p) => atGuest.push(p) })
+  await guest.start()
+  const id = await guest.waitHost(3000)
+  assert.ok(id)
+  assert.equal(await guest.send(id, { type: 'vault.enroll', big: 'e'.repeat(6000) }), true, 'llegó el acuse')
+  await until(() => atGuest.length === 1, 8000)
+  await new Promise((r) => setTimeout(r, 1500))
+  assert.equal(atHost.length, 1, 'entregado una sola vez')
+  assert.equal(atHost[0].big.length, 6000)
+  assert.equal(atGuest.length, 1)
+  assert.equal(atGuest[0].acta.length, 12000)
+  host.stop(); guest.stop()
 })

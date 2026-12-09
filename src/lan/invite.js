@@ -23,6 +23,13 @@ const HI_MS = 1_000
 const PIECE = 1000
 const MAX_PIECES = 256
 const MAX_PACKET = 60_000
+/** Sin acuse en este tiempo, se vuelve a mandar el mensaje entero (UDP pierde paquetes). */
+const RETRY_MS = 400
+const TRIES = 8
+/** Lo ya entregado se recuerda este rato, para no entregar dos veces un reenvío. */
+const DONE_MS = 60_000
+/** Ventana del antirrepetición: un paquete que llega desordenado vale si no se vio y no es tan viejo. */
+const REPLAY_WINDOW = 4096
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -46,7 +53,7 @@ export async function inviteKeys (secret) {
 }
 
 /**
- * @typedef {{ addr: string, port: number, lastN: number, parts: Map<string, { of: number, got: Map<number, string>, at: number }> }} Remote
+ * @typedef {{ addr: string, port: number, lastN: number, parts: Map<string, { of: number, got: Map<number, string>, at: number }>, done: Map<string, number>, seen: Set<number> }} Remote
  */
 
 /**
@@ -82,6 +89,11 @@ export class LanInvite {
     /** Los envíos en curso: `stop()` los deja terminar. @type {Set<Promise<boolean>>} */
     this._sending = new Set()
     this._stopping = false
+    /** Los acuses que se esperan: id del mensaje → quien espera. @type {Map<string, () => void>} */
+    this._acks = new Map()
+    /** Los paquetes se atienden EN ORDEN: en paralelo, uno con `n` mayor que terminaba antes
+     * hacía descartar como repetido al anterior. */
+    this._queue = Promise.resolve()
   }
 
   get _mine () { return /** @type {NonNullable<LanInvite['keys']>} */ (this.keys)[this.role] }
@@ -108,7 +120,8 @@ export class LanInvite {
       if (!this.addrs.length) { try { sock.addMembership(this.group) } catch (_) {} }
     }
     const onMsg = (/** @type {Uint8Array} */ buf, /** @type {{ address: string, port: number }} */ rinfo) => {
-      this._onPacket(new Uint8Array(buf), rinfo).catch(() => { this.stats.dropped++ })
+      const b = new Uint8Array(buf)
+      this._queue = this._queue.then(() => this._onPacket(b, rinfo)).catch(() => { this.stats.dropped++ })
     }
     sock.on('error', () => {})
     sock.on('message', onMsg)
@@ -208,17 +221,37 @@ export class LanInvite {
     return p
   }
 
-  /** @param {Remote} r @param {string} to @param {any} payload @returns {Promise<boolean>} */
+  /**
+   * Manda el mensaje en trozos y espera el acuse; sin él, lo vuelve a mandar entero (el que recibe
+   * junta los trozos de los dos envíos). UDP pierde paquetes cuando la máquina va cargada, y un
+   * trozo perdido dejaba el alta esperando hasta agotar el plazo.
+   * @param {Remote} r @param {string} to @param {any} payload @returns {Promise<boolean>} false = sin acuse
+   */
   async _sendPieces (r, to, payload) {
     const text = JSON.stringify(payload)
     const pieces = Math.max(1, Math.ceil(text.length / PIECE))
     if (pieces > MAX_PIECES) throw Object.assign(new Error('lan: message too big for the pairing channel'), { code: 'too-big' })
     const id = hex(globalThis.crypto.getRandomValues(new Uint8Array(6)))
-    for (let i = 0; i < pieces; i++) {
-      const b = await this._seal({ t: 'msg', from: this.id, to, n: ++this.n, id, i, of: pieces, d: text.slice(i * PIECE, (i + 1) * PIECE) })
-      await this._send(b, r.addr, r.port)
-    }
-    return true
+    let acked = false
+    const ack = new Promise((resolve) => this._acks.set(id, () => { acked = true; resolve(undefined) }))
+    try {
+      for (let tryN = 0; tryN < TRIES && !acked && this.sock; tryN++) {
+        for (let i = 0; i < pieces && !acked; i++) {
+          const b = await this._seal({ t: 'msg', from: this.id, to, n: ++this.n, id, i, of: pieces, d: text.slice(i * PIECE, (i + 1) * PIECE) })
+          await this._send(b, r.addr, r.port)
+        }
+        let t
+        await Promise.race([ack, new Promise((resolve) => { t = setTimeout(resolve, RETRY_MS * (tryN + 1)); t.unref?.() })])
+        clearTimeout(t)
+      }
+    } finally { this._acks.delete(id) }
+    return acked
+  }
+
+  /** @param {Remote} r @param {string} to @param {string} id */
+  async _ack (r, to, id) {
+    const b = await this._seal({ t: 'ack', from: this.id, to, n: ++this.n, id })
+    await this._send(b, r.addr, r.port)
   }
 
   /** @param {Uint8Array} buf @param {{ address: string, port: number }} rinfo */
@@ -235,9 +268,14 @@ export class LanInvite {
       } catch (_) { this.stats.dropped++; continue }
       if (typeof body?.from !== 'string' || typeof body.n !== 'number') { this.stats.dropped++; continue }
       let r = this.remotes.get(body.from)
-      if (r && body.n <= r.lastN) { this.stats.dropped++; continue }
-      if (!r) { r = { addr: rinfo.address, port: rinfo.port, lastN: 0, parts: new Map() }; this.remotes.set(body.from, r) }
-      r.lastN = body.n
+      // ANTIRREPETICIÓN CON VENTANA: UDP desordena, y exigir `n` creciente tiraba paquetes buenos.
+      if (r && (body.n <= r.lastN - REPLAY_WINDOW || r.seen.has(body.n))) { this.stats.dropped++; continue }
+      if (!r) { r = { addr: rinfo.address, port: rinfo.port, lastN: 0, parts: new Map(), done: new Map(), seen: new Set() }; this.remotes.set(body.from, r) }
+      r.seen.add(body.n)
+      if (body.n > r.lastN) {
+        r.lastN = body.n
+        if (r.seen.size > REPLAY_WINDOW) for (const n of r.seen) if (n <= r.lastN - REPLAY_WINDOW) r.seen.delete(n)
+      }
       r.addr = rinfo.address
       r.port = rinfo.port
       this.stats.received++
@@ -255,7 +293,11 @@ export class LanInvite {
       }
       return
     }
-    if (body.t !== 'msg' || body.to !== this.id) return
+    if (body.to !== this.id) return
+    if (body.t === 'ack') { if (typeof body.id === 'string') this._acks.get(body.id)?.(); return }
+    if (body.t !== 'msg' || typeof body.id !== 'string') return
+    // Un reenvío de algo ya entregado: el acuse se perdió. Se vuelve a acusar y no se entrega.
+    if (r.done.has(body.id)) { this._ack(r, from, body.id).catch(() => {}); return }
     if (!Number.isInteger(body.of) || body.of < 1 || body.of > MAX_PIECES || !Number.isInteger(body.i) || typeof body.d !== 'string') return
     let acc = r.parts.get(body.id)
     if (!acc) { acc = { of: body.of, got: new Map(), at: Date.now() }; r.parts.set(body.id, acc) }
@@ -263,6 +305,10 @@ export class LanInvite {
     for (const [id, a] of r.parts) if (Date.now() - a.at > 30_000) r.parts.delete(id)
     if (acc.got.size < acc.of) return
     r.parts.delete(body.id)
+    const now = Date.now()
+    for (const [id, at] of r.done) if (now - at > DONE_MS) r.done.delete(id)
+    r.done.set(body.id, now)
+    this._ack(r, from, body.id).catch(() => {})
     let parsed
     try { parsed = JSON.parse([...Array(acc.of).keys()].map((i) => acc.got.get(i)).join('')) } catch (_) { return }
     this.o.onMessage(from, parsed)
