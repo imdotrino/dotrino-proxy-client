@@ -284,6 +284,15 @@ TTL 1). Se enciende pasando `accountMembers` (los miembros del acta, `{ pub, enc
   proxio durante 2 minutos. El primer mensaje nunca espera.
 - `stats().transports[].lanSignals`: paquetes enviados, recibidos, descartados y aparatos vistos.
 
+**Emparejar en la red local, sin el proxio** (0.60.0+, Node). El aparato que se empareja todavía
+no está en el acta, así que no le sirven las señales de arriba. Lo que comparte con la bóveda es la
+invitación: `openLocalPairing(sn, 'host' | 'guest')` abre el canal de esa invitación, con la llave
+sacada de su `sn` (una por sentido). Lo que llega sale por `message` desde `lan:<id>`, y
+`send('lan:<id>', …)` contesta por el mismo canal, sin conexión al proxio. Lo usan la bóveda al
+abrir una invitación y `enrollWithVault` de `@dotrino/vault` al enrolar. El alta sigue protegida
+igual: el código que se teclea en la bóveda, la firma de la maestra en cada respuesta y «dos
+aparatos responden, se cancela».
+
 Diseño completo: [`docs/senales-locales.md`](./docs/senales-locales.md). El navegador no tiene
 UDP; el socket local de la máquina y la huella en el buzón del perfil están diseñados ahí y no
 están hechos.

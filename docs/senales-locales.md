@@ -130,3 +130,25 @@ Orden para la señalización: socket de la máquina → red local (UDP) → huel
 - Un `hi` de un aparato que no está en el acta, uno manipulado y una señal repetida se ignoran.
 - Dos aparatos en redes distintas, con el proxio cortado para las señales: se encuentran por la
   huella del buzón y conectan (directo o por el TURN del perfil).
+
+## Emparejar en la red local (0.60.0)
+
+> Dueño, 2026-12-09: *«una de las únicas comunicaciones que debería aceptarse en red local que no
+> pertenecen al acta es el emparejamiento… emparejado local no debe llegar nunca al proxy, sino si
+> cae el proxy nunca se podría ni emparejar».*
+
+`src/lan/invite.js`. La llave sale del `sn` de la invitación (HKDF, una por sentido), con el mismo
+formato de paquete que las señales, en el puerto 47769 del mismo grupo.
+
+- **La bóveda** (`host`) escucha el grupo en 47769 y contesta desde un puerto suyo: en 47769 pueden
+  escuchar varias bóvedas de la misma máquina, y Linux entrega lo unicast a una sola.
+- **El aparato** (`guest`) pregunta `who` al grupo cada segundo hasta que la bóveda le contesta
+  `hi` a su dirección. Desde ahí, todo es unicast.
+- `stop()` deja terminar lo que se está mandando: la bóveda cierra la invitación justo al contestar
+  el alta, y cerrar en seco cortaba el certificado a medias.
+- `@dotrino/vault`: la bóveda abre el canal al anunciar la invitación; `enrollWithVault` busca a la
+  bóveda 3 s en la red local antes de ir por el proxio. Sin proxio, la bóveda sigue arrancando y
+  sirviendo, y vuelve a marcar.
+
+Probado en `dotrino-test` (`smoke:lan-pairing`): bóveda y aparato en cajas distintas, con el proxio
+apuntando a una dirección que no existe; el alta termina con el certificado.

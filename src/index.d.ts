@@ -460,6 +460,8 @@ export class WebSocketProxyClient {
   discoverBluetooth (opts: { kind: string; timeoutMs?: number; onFound?: (b: BluetoothBeacon) => void }): Promise<BluetoothBeacon[]>
   /** Announces `{kind, data}` on every medium this client has (Bluetooth, local network). Throws `no-nearby`. */
   announceNearby (kind: string, data: string): Promise<() => void>
+  /** Emparejar en la red local sin el proxio (Node): el canal de una invitación. Lo que llega sale por `message` desde `lan:<id>`; `send('lan:<id>', …)` contesta. */
+  openLocalPairing (secret: string, role: 'host' | 'guest', opts?: { dgram?: any, os?: any, port?: number }): Promise<{ waitHost (ms: number): Promise<string | null>, stop (): void }>
   /** What is announced nearby with that `kind`, by every medium at once. Throws `no-nearby`. */
   discoverNearby (opts: { kind: string; timeoutMs?: number; onFound?: (b: NearbyBeacon) => void }): Promise<NearbyBeacon[]>
   /** Cuánto entró y salió, por conexión, y por qué camino (proxio, WebRTC directo o por TURN). */

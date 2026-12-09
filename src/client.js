@@ -393,6 +393,8 @@ export class WebSocketProxyClient {
     this._lanSigStarting = null
     /** @type {Map<string, number>} token → cuándo falló negociar por la red local */
     this._lanSkip = new Map()
+    /** Los canales de emparejar en la red local, por invitación (lan/invite.js). @type {Set<import('./lan/invite.js').LanInvite>} */
+    this._invites = new Set()
     /** @type {Promise<void>} las señales salen en orden */
     this._lanQueue = Promise.resolve()
   }
@@ -414,6 +416,41 @@ export class WebSocketProxyClient {
       return
     }
     this._proxySendOne(to, payload)
+  }
+
+  /**
+   * EMPAREJAR EN LA RED LOCAL SIN EL PROXIO (lan/invite.js; Node). Abre el canal de una
+   * invitación: `host` es la bóveda que la abrió, `guest` el aparato que la tiene. Lo que llega
+   * sale por `message` con remitente `lan:<id>`, y `send('lan:<id>', …)` contesta por el mismo
+   * canal. No necesita estar conectado al proxio: es justo para cuando no lo hay.
+   * @param {string} secret el `sn` de la invitación
+   * @param {'host' | 'guest'} role
+   * @param {{ dgram?: any, os?: any, port?: number }} [opts] solo para las pruebas
+   * @returns {Promise<{ waitHost: (ms: number) => Promise<string | null>, stop: () => void }>}
+   */
+  async openLocalPairing (secret, role, opts = {}) {
+    if (!secret) throw errorWithCode('lan: pairing needs the invitation secret', 'bad-request')
+    const mod = './lan/invite.js'
+    const { LanInvite } = /** @type {typeof import('./lan/invite.js')} */ (await import(/* @vite-ignore */ mod))
+    const inv = new LanInvite({
+      secret, role, ...opts,
+      onMessage: (from, payload) => this._emit('message', 'lan:' + from, payload, { via: 'lan' })
+    })
+    await inv.start()
+    this._invites.add(inv)
+    return {
+      waitHost: async (ms) => { const id = await inv.waitHost(ms); return id ? 'lan:' + id : null },
+      stop: () => { inv.stop(); this._invites.delete(inv) }
+    }
+  }
+
+  /** @param {string} to `lan:<id>` @param {any} payload */
+  _sendLocalPairing (to, payload) {
+    const id = to.slice(4)
+    for (const inv of this._invites) {
+      if (inv.remotes.has(id)) { inv.send(id, payload).catch((e) => this._emit('error', { type: 'lan_pairing', error: e })); return }
+    }
+    this._emit('error', { type: 'lan_pairing', error: errorWithCode(`lan: nobody at ${to}`, 'no-peer') })
   }
 
   /** Arranca (o, si ya está, repite el `hi` con el token nuevo) las señales por la red local. */
@@ -624,6 +661,8 @@ export class WebSocketProxyClient {
       this._turnTimer = null
     }
     if (this._lanSig) { this._lanSig.stop(); this._lanSig = null }
+    for (const inv of this._invites) inv.stop()
+    this._invites.clear()
     if (this._rtc) this._rtc.closeAll()
     if (this._ble) this._ble.stop().catch(() => {})
     if (this.ws) {
@@ -734,7 +773,11 @@ export class WebSocketProxyClient {
         'requireSealed: refusing to send a directed message in the clear — use sendSealedTo()',
         'unsealed')
     }
-    const tokens = Array.isArray(to) ? to : [to]
+    let tokens = Array.isArray(to) ? to : [to]
+    // Lo de emparejar en la red local no toca el proxio (openLocalPairing).
+    const local = tokens.filter((t) => typeof t === 'string' && t.startsWith('lan:'))
+    for (const t of local) this._sendLocalPairing(t, payload)
+    if (local.length) { tokens = tokens.filter((t) => !local.includes(t)); if (!tokens.length) return }
     // UNO GRANDE, EN PARTES, A QUIEN LO ENTIENDE (0.49.0): lo que pasa de lo que admite el camino
     // de ese token sale troceado (parts.js) si su saludo dijo `parts`. Y lo que va detrás a un
     // token que está recibiendo partes espera su turno: si no, adelantaría al grande.
