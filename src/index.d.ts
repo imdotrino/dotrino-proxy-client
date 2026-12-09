@@ -347,6 +347,8 @@ export class WebSocketProxyClient {
    */
   /** Por dónde le llega ahora un mensaje a este token (0.34.0). */
   routeTo (token: string | null): Promise<'socket' | 'direct' | 'turn' | 'webrtc' | 'bluetooth' | 'proxy' | 'offline'>
+  /** El mejor camino hacia los tokens conocidos de esta llave; `proxy` si no se conoce ninguno. */
+  routeToPubkey (pubkey: string): Promise<'socket' | 'direct' | 'turn' | 'webrtc' | 'bluetooth' | 'proxy' | 'offline'>
   sendSealedTo (
     toTokens: string | string[],
     payload: any,

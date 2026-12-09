@@ -33,12 +33,12 @@ test('sin saludo no se sella por token: para y lo dice con su code', async () =>
   assert.equal(c.sent.length, 0, 'no salió nada al cable')
 })
 
-test('el saludo dice quién soy y qué entiendo, y nada más', () => {
+test('el saludo dice quién soy, qué entiendo y de qué app soy, y nada más', () => {
   const c = client({ requireSealed: true })
   c.myPublickey = 'PK-MIA'
   c.helloTo('OTRO')
   const [greeting] = directed(c, 'OTRO')
-  assert.deepEqual(greeting, { t: '__cc_hello__', publickey: 'PK-MIA', speaks: ['binary', 'parts'] })
+  assert.deepEqual(greeting, { t: '__cc_hello__', publickey: 'PK-MIA', speaks: ['binary', 'parts'], app: null })
 })
 
 test('saludar sin identificarse no sale: un saludo sin identidad no dice nada', () => {

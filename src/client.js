@@ -197,6 +197,13 @@ export class WebSocketProxyClient {
     this._pubkeySpeaks = new Map()
     /** @type {Set<string>} */
     this._helloSent = new Set()
+    // La app que dijo ser cada token en su saludo (`null`: ninguna, o sea todas las de su llave).
+    // Sin entrada no se sabe (un saludo de antes de 0.58.0) y no se le manda nada por un canal
+    // directo en lugar de por su pubkey: el proxio podría haberlo entregado a otra conexión.
+    /** @type {Map<string, string | null>} */
+    this._tokenApps = new Map()
+    /** Tokens a los que ya se preguntó de qué app son (`_knownTokensOf`). @type {Set<string>} */
+    this._appAsked = new Set()
 
     /**
      * Mi propia identidad en el cable, la que `identify` dejó atada a este token.
@@ -891,6 +898,7 @@ export class WebSocketProxyClient {
    * @param {string|string[]} toPubkeys
    * @param {any} payload
    * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [options]
+   * @returns {Promise<void>}
    */
   async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, ...opts } = {}) {
     const list = Array.isArray(toPubkeys) ? toPubkeys : [toPubkeys]
@@ -920,6 +928,22 @@ export class WebSocketProxyClient {
       if (byMailbox.length) await this._sendViaMailbox(byMailbox, m, { peerEncPub, pilar, ...opts })
       return
     }
+    // EL CAMINO MÁS DIRECTO TAMBIÉN POR PUBKEY (smoke:messenger-ladder, 2026-12-09). Antes todo
+    // lo que iba por pubkey salía por el proxio aunque hubiera un canal directo abierto con ese
+    // aparato, y nada lo subía de escalón: la terminal y el messenger se hablaban por internet
+    // para siempre mientras solo hubiera texto. Ahora: si con esa llave hay UN canal directo
+    // abierto y es de la app a la que va, sale por él; si no, sale por el proxio y la conexión
+    // mejora por debajo (sin esperar a nada).
+    /** @type {Array<[string, string]>} */
+    const viaDirect = []
+    for (const pk of list) {
+      const t = this._directTokenFor(pk, opts.app)
+      if (t) viaDirect.push([pk, t])
+      else this._upgradeDirect(this._knownTokensOf(pk))
+    }
+    for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar })
+    if (viaDirect.length === list.length) return
+    if (viaDirect.length) return this.sendSealed(list.filter((pk) => !viaDirect.some(([d]) => d === pk)), payload, { peerEncPub, pilar, ...opts })
     // Por pubkey todo va por el proxio: si no admite bytes, se dice antes de mandar nada. Y
     // si alguno de los destinatarios dijo que no los entiende, tampoco.
     if (m.bin) { this._needBinaryProxy(); this._needPeerBinary(list) }
@@ -1041,6 +1065,27 @@ export class WebSocketProxyClient {
       try { return (await rtc.probeRoute(peer)) || 'webrtc' } catch (_) { return 'webrtc' }
     }
     return 'proxy'
+  }
+
+  /**
+   * POR DÓNDE LE LLEGA AHORA un mensaje mandado a esta LLAVE (`sendSealed`): el mejor camino de
+   * los tokens que se conocen de ella. Sin ninguno, `proxy`: por pubkey el proxio lo entrega en
+   * vivo o lo guarda en su cola. Para enseñarlo en un chat con alguien a quien se escribe por llave
+   * (los aparatos de tu cuenta, en el messenger).
+   * @param {string} pubkey
+   * @returns {Promise<'socket'|'direct'|'turn'|'webrtc'|'bluetooth'|'proxy'|'offline'>}
+   */
+  async routeToPubkey (pubkey) {
+    if (!this._connected) return 'offline'
+    /** @type {Array<'socket'|'direct'|'turn'|'webrtc'|'bluetooth'|'proxy'|'offline'>} */
+    const order = ['socket', 'direct', 'bluetooth', 'webrtc', 'turn', 'proxy', 'offline']
+    let best = /** @type {'proxy'} */ ('proxy')
+    for (const [t, pk] of this._tokenPubkeys) {
+      if (!samePubkey(pk, pubkey)) continue
+      const r = await this.routeTo(t)
+      if (order.indexOf(r) < order.indexOf(best)) best = /** @type {any} */ (r)
+    }
+    return best
   }
 
   /**
@@ -1234,7 +1279,7 @@ export class WebSocketProxyClient {
     for (const t of tokens) {
       if (!t || t === this.token) continue
       this._helloSent.add(t)
-      this._proxySendOne(t, { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS })
+      this._proxySendOne(t, { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, app: this.app })
     }
   }
 
@@ -1259,7 +1304,7 @@ export class WebSocketProxyClient {
       const done = (t) => { off(); clearTimeout(timer); resolve(t) }
       const off = this.on('peer_identity', (/** @type {string} */ t, /** @type {string} */ pk) => { if (samePubkey(pk, pubkey)) done(t) })
       const timer = setTimeout(() => done(null), timeoutMs)
-      this._sendByPubkeyRaw([pubkey], { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, ask: true }, { ephemeral: true, app })
+      this._sendByPubkeyRaw([pubkey], { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, app: this.app, ask: true }, { ephemeral: true, app })
     })
   }
 
@@ -1302,10 +1347,12 @@ export class WebSocketProxyClient {
    * @param {string | null} [token]
    */
   forgetToken (token) {
-    if (token == null) { this._tokenPubkeys.clear(); this._helloSent.clear(); this._tokenSpeaks.clear(); return }
+    if (token == null) { this._tokenPubkeys.clear(); this._helloSent.clear(); this._tokenSpeaks.clear(); this._tokenApps.clear(); this._appAsked.clear(); return }
     this._tokenPubkeys.delete(token)
     this._helloSent.delete(token)
     this._tokenSpeaks.delete(token)
+    this._tokenApps.delete(token)
+    this._appAsked.delete(token)
   }
 
   /**
@@ -1347,6 +1394,7 @@ export class WebSocketProxyClient {
       return
     }
     this._tokenPubkeys.set(from, msg.publickey)
+    if ('app' in msg) this._tokenApps.set(from, typeof msg.app === 'string' && APP_RE.test(msg.app) ? msg.app : null)
     const speaks = new Set(Array.isArray(msg.speaks) ? msg.speaks.filter((/** @type {unknown} */ x) => typeof x === 'string').slice(0, 32) : [])
     this._tokenSpeaks.set(from, speaks)
     this._pubkeySpeaks.set(msg.publickey, speaks)
@@ -1964,6 +2012,58 @@ export class WebSocketProxyClient {
     // Renovar con margen antes de que caduquen (mínimo 30 s entre renovaciones).
     later(() => { this._profileIce().catch(() => {}) }, Math.max(30000, (res.expires || 0) - Date.now() - 60000))
     return true
+  }
+
+  /**
+   * Los tokens de esta llave que el proxio le entregaría a `app` (los que dijeron en su saludo de
+   * qué app son; ver `_tokenApps`).
+   * @param {string} pubkey @param {string | null | undefined} app
+   * @returns {string[]}
+   */
+  _tokensFor (pubkey, app) {
+    const want = checkApp(app)
+    /** @type {string[]} */
+    const out = []
+    for (const [t, pk] of this._tokenPubkeys) {
+      if (!samePubkey(pk, pubkey) || !this._tokenApps.has(t)) continue
+      const has = this._tokenApps.get(t)
+      if (!want || !has || has === want) out.push(t)
+    }
+    return out
+  }
+
+  /**
+   * Todos los tokens que se conocen de esta llave, de la app que sean: hacia ellos se sube de
+   * escalón. Al que no dijo de qué app es se le pregunta, una vez, con un saludo que pide
+   * respuesta (lo que llega del proxio trae la llave, `from_publickey`, pero no la app).
+   * @param {string} pubkey
+   * @returns {string[]}
+   */
+  _knownTokensOf (pubkey) {
+    /** @type {string[]} */
+    const out = []
+    for (const [t, pk] of this._tokenPubkeys) {
+      if (!samePubkey(pk, pubkey)) continue
+      out.push(t)
+      if (!this._tokenApps.has(t) && !this._appAsked.has(t) && this.myPublickey) {
+        this._appAsked.add(t)
+        this._helloSent.add(t)
+        this._proxySendOne(t, { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, app: this.app, ask: true })
+      }
+    }
+    return out
+  }
+
+  /**
+   * El token por el que mandar EN LUGAR de la pubkey: el único de esa llave para esa app, y con
+   * canal directo abierto. Con dos (dos pestañas del messenger) no se elige: el proxio se lo da a
+   * las dos.
+   * @param {string} pubkey @param {string | null | undefined} app
+   * @returns {string | null}
+   */
+  _directTokenFor (pubkey, app) {
+    const tokens = this._tokensFor(pubkey, app)
+    return tokens.length === 1 && this._directFor(tokens[0]) ? tokens[0] : null
   }
 
   /**
