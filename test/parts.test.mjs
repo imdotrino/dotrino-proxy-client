@@ -326,3 +326,13 @@ test('routeTo dice por dónde va: proxio, canal directo o sin conexión', async 
   a._connected = false
   assert.equal(await a.routeTo('B'), 'offline')
 })
+
+test('buzón: un perfil con transporte pero sin buzón dice needs-direct-or-config (el contrato), con la causa dentro', async () => {
+  const { a, keyB } = await par()
+  a.setTransport({ mailbox: async () => { throw Object.assign(new Error('transport: there is no mailbox in this profile'), { code: 'no-mailbox' }) } })
+  await assert.rejects(a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 2), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
+    (e) => e.code === 'needs-direct-or-config' && e.cause?.code === 'no-mailbox')
+  // Otro fallo del buzón sigue siendo ese fallo: no se disfraza.
+  a.setTransport({ mailbox: async () => { throw Object.assign(new Error('boom'), { code: 'turn-provider-error' }) } })
+  await assert.rejects(a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 2), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }), { code: 'turn-provider-error' })
+})

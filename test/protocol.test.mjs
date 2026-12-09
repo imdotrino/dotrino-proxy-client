@@ -70,12 +70,13 @@ async function waitFrames (ws, kind, n, ms = 3000) {
 }
 
 /** Cliente conectado a un socket falso, sin WebRTC ni heartbeat de por medio. */
-async function connected () {
+async function connected (extra = {}) {
   const c = new WebSocketProxyClient({
     url: 'wss://falso',
     enableWebRTC: false,
     enableHeartbeat: false,
-    autoReconnect: false
+    autoReconnect: false,
+    ...extra
   })
   const p = c.connect()
   await new Promise((r) => setTimeout(r, 0))
@@ -168,6 +169,17 @@ test('identify exige el sobre firmado', async () => {
   ws.reply({ type: 'identified', id: m.id, queued_delivered: 3 })
   assert.equal((await p).queued_delivered, 3)
   c.close()
+})
+
+test('inbox: false se dice al identificarse (una conexión de consulta no es un buzón); sin él no va nada', async () => {
+  const a = await connected({ inbox: false })
+  a.c.identify({ data: { op: 'identify' }, signature: 'firma' }).catch(() => {})
+  assert.equal(a.ws.lastSent.inbox, false)
+  a.c.close()
+  const b = await connected()
+  b.c.identify({ data: { op: 'identify' }, signature: 'firma' }).catch(() => {})
+  assert.equal('inbox' in b.ws.lastSent, false)
+  b.c.close()
 })
 
 test('sendByPubkey solo marca ephemeral cuando se pide', async () => {

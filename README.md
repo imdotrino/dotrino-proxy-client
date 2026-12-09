@@ -12,6 +12,12 @@ npm install @dotrino/proxy-client
 
 ## Uso
 
+**Conexión de consulta: `inbox: false`** (0.59.0+, proxio ≥ 1.13.0). Un cliente corto que se
+identifica con la llave del aparato solo para preguntar algo (a la bóveda, por ejemplo) no es el
+buzón de ese aparato. Con `inbox: false` el proxio no le entrega lo que va por pubkey ni le vacía la
+cola offline; lo que va a su token le llega igual. Sin eso, un mensaje dirigido al aparato podía
+caer en la consulta, que lo descartaba, y el proxio lo daba por entregado.
+
 ```js
 import { WebSocketProxyClient } from '@dotrino/proxy-client'
 
@@ -202,7 +208,13 @@ tiempo**: esta lista es por donde se sabrá quién ya puede.
 **No hay TURN público** (dueño, 2026-12-06). El TURN es del perfil: va en el cajón `transport` de
 su bóveda (Cloudflare o coturn) y lo usan todos los aparatos de la cuenta. El cliente lo
 pide al transporte del perfil al identificarse (o al recibir `setTransport()`), lo pone junto a los
-STUN y lo renueva un minuto antes de que caduque. Afecta a las conexiones P2P **nuevas**.
+STUN y lo renueva un minuto antes de que caduque. Afecta a las conexiones P2P **nuevas**, y
+(0.59.0+) **vuelve a negociar enseguida las que ya fallaron sin él**: el primer intento suele salir
+antes de que lleguen las credenciales, y antes se quedaba en el proxio 2 minutos.
+
+Cada intento de canal directo lleva su `sid` (0.59.0+). Si la otra punta abandona su conexión y
+empieza otra, su oferta nueva no cae sobre la conexión vieja de este lado (ICE conectaba, pero el
+DTLS esperaba la huella de antes y el canal no abría nunca).
 
 Sin TURN (el perfil no lo tiene, el aparato no tiene el permiso, no está emparejado) se sigue sin
 relevo: se emite `turn_unavailable` con el `code` y `stats().turn` dice por qué. Eso no se arregla
@@ -256,6 +268,25 @@ const vistos = await client.discoverNearby({ kind: 'contact', timeoutMs: 6000 })
 
 import { discoverLan } from '@dotrino/proxy-client/lan'                  // solo la red local, sin cliente
 ```
+
+## Señales por la red local, sin el proxio (0.59.0+, Node)
+
+Para abrir WebRTC entre dos aparatos de la **misma cuenta** en la misma red, las señales (oferta,
+respuesta, candidatos) no pasan por el proxio: van por un grupo UDP multicast (`239.255.77.68:47768`,
+TTL 1). Se enciende pasando `accountMembers` (los miembros del acta, `{ pub, encPub }`) y
+`myEncPrivateKey`; lo hace `@dotrino/remote-agent` con el acta de confianza del enlace.
+
+- **Solo miembros del acta.** Cada pareja deriva su llave (ECDH entre sus llaves de cifrado, una
+  por sentido). El paquete lleva una etiqueta que cambia cada 10 minutos: para quien no es de la
+  cuenta es basura, y dos paquetes no se pueden asociar.
+- **Solo la negociación.** El canal que sale es el de siempre (directo, o por el TURN del perfil).
+- Si la red bloquea el UDP y la negociación no termina, las señales a ese aparato vuelven al
+  proxio durante 2 minutos. El primer mensaje nunca espera.
+- `stats().transports[].lanSignals`: paquetes enviados, recibidos, descartados y aparatos vistos.
+
+Diseño completo: [`docs/senales-locales.md`](./docs/senales-locales.md). El navegador no tiene
+UDP; el socket local de la máquina y la huella en el buzón del perfil están diseñados ahí y no
+están hechos.
 
 ## El cliente D-Bus (0.48.0+)
 

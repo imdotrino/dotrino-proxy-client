@@ -55,6 +55,18 @@ export interface WebSocketProxyClientOptions {
    * it only its own queued messages. a-z, 0-9 and `-`, up to 32. Without it: everything.
    */
   app?: string
+  /**
+   * `false` on a short QUERY connection (websocket-proxy >= 1.13.0): it identifies so the proxy
+   * knows who speaks, but nothing addressed by pubkey is delivered to it and it does not drain the
+   * offline queue. What is sent to its token still arrives. Default true.
+   */
+  inbox?: boolean
+  /**
+   * Los miembros del acta de la cuenta (`pub` y `encPub` de cada uno). Con `lan: true` y la llave
+   * de cifrado, las señales de WebRTC y Bluetooth con ellos van por la red local, cifradas con una
+   * llave por pareja (docs/senales-locales.md). Con cualquier otro, por el proxio.
+   */
+  accountMembers?: () => Array<{ pub: string, encPub: string }> | Promise<Array<{ pub: string, encPub: string }>>
   /** Application-level ping to detect half-open sockets. Default true. */
   enableHeartbeat?: boolean
   /** Ms between pings. Default 20000. */
@@ -252,6 +264,8 @@ export interface TransportStats {
   bluetooth: boolean
   /** El relevo TURN: null si nunca se pidió; si no, activo o por qué no (the `code` of the profile transport: `no-turn`, `no-transport-permission`, `not-paired`…). */
   turn: { active: boolean; code: string | null; retryAt?: number | null; expiresAt?: number | null } | null
+  /** Señales por la red local entre miembros del acta (docs/senales-locales.md), o null si no están encendidas. */
+  lanSignals: { sent: number; received: number; dropped: number; peers: number } | null
   since: number
   /** El WebSocket del proxio entero: frames y bytes, incluido lo que no va a ninguna conexión. */
   proxy: { bytesIn: number; bytesOut: number; framesIn: number; framesOut: number }

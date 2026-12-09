@@ -7,7 +7,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { WebRTCManager, setPeerConnection, NEGOTIATE_TIMEOUT_MS, RETRY_AFTER_FAIL_MS } from '../src/webrtc.js'
+import { WebRTCManager, setPeerConnection, NEGOTIATE_TIMEOUT_MS, RETRY_AFTER_FAIL_MS, RTC_TAG } from '../src/webrtc.js'
 
 class SilentPC {
   constructor () { this.signalingState = 'stable'; this.connectionState = 'new' }
@@ -49,5 +49,65 @@ test('nadie contesta: pasado el plazo se da por fallido, se avisa, y más tarde 
   await Promise.resolve()
   assert.equal(signals, 2)
   assert.equal((await m.describe()).get('b-mayor'), 'connecting')
+  m.closeAll()
+})
+
+test('falló sin el TURN y el TURN llega después: se reintenta ya, no dentro de 2 min', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  setPeerConnection(SilentPC)
+  const events = []
+  let signals = 0
+  const m = new WebRTCManager({
+    getSelfToken: () => 'a-menor',
+    signalSend: () => { signals++ },
+    deliverMessage: () => {},
+    emit: (ev, e) => { if (ev === 'error') throw e.error; events.push(ev) }
+  })
+  m.trySend('b-mayor', '{}')
+  await Promise.resolve()
+  m.setIceServers([{ urls: 'turn:relevo:3478', username: 'u', credential: 'c' }])
+  t.mock.timers.tick(NEGOTIATE_TIMEOUT_MS + 1)
+  assert.ok(events.includes('webrtc_stale_fail'), 'avisa de que falló con la lista vieja')
+  assert.deepEqual(m.takeStaleFailed(), ['b-mayor'])
+  m.trySend('b-mayor', '{}')
+  await Promise.resolve()
+  assert.equal(signals, 2, 'negocia otra vez sin esperar RETRY_AFTER_FAIL_MS')
+
+  // Con la misma lista, un fallo sí espera.
+  t.mock.timers.tick(NEGOTIATE_TIMEOUT_MS + 1)
+  m.setIceServers([{ urls: 'turn:relevo:3478', username: 'u', credential: 'c' }])
+  assert.deepEqual(m.takeStaleFailed(), [])
+  m.trySend('b-mayor', '{}')
+  await Promise.resolve()
+  assert.equal(signals, 2)
+  m.closeAll()
+})
+
+test('la otra punta empieza un intento nuevo (otro sid): la conexión vieja se cierra, no se reutiliza', async () => {
+  setPeerConnection(SilentPC)
+  const sent = []
+  const m = new WebRTCManager({
+    getSelfToken: () => 'b-mayor',
+    signalSend: (to, body) => { sent.push(body) },
+    deliverMessage: () => {},
+    emit: (ev, e) => { if (ev === 'error') throw e.error }
+  })
+  const offer = { type: 'offer', sdp: 'v=0' }
+  m.handleIncoming('a-menor', { t: RTC_TAG, sid: 'uno', kind: 'sdp', sdp: offer })
+  await new Promise((r) => setTimeout(r, 0))
+  const first = m.peers.get('a-menor')
+  assert.ok(first.pc, 'contesta en una conexión')
+  assert.equal(first.remoteSid, 'uno')
+  assert.ok(sent.every((b) => typeof b.sid === 'string' && b.sid === first.sid), 'lo que manda lleva su sid')
+
+  // Restos del intento viejo después de saber del nuevo: se tiran.
+  m.handleIncoming('a-menor', { t: RTC_TAG, sid: 'dos', kind: 'sdp', sdp: offer })
+  await new Promise((r) => setTimeout(r, 0))
+  const second = m.peers.get('a-menor')
+  assert.notEqual(second, first, 'un par nuevo')
+  assert.equal(first.pc.closed, true, 'la conexión vieja se cerró')
+  assert.equal(second.remoteSid, 'dos')
+  m.handleIncoming('a-menor', { t: RTC_TAG, sid: 'uno', kind: 'ice', candidate: { candidate: 'x' } })
+  assert.equal(second.pendingCandidates.length, 0)
   m.closeAll()
 })

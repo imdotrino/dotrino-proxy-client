@@ -32,6 +32,8 @@ const HELLO_TAG = '__cc_hello__'
 const SPEAKS = ['binary', 'parts']
 /** Cuánto espera lo grande a que abra un canal directo antes de ir al buzón (o fallar). */
 const DIRECT_WAIT_MS = 10000
+/** Tras fallar una negociación por la red local, cuánto va por el proxio la siguiente con ese token. */
+const LAN_SKIP_MS = 2 * 60_000
 
 /** @typedef {import('./index.js').WebSocketProxyClientOptions} WebSocketProxyClientOptions */
 /** @typedef {import('./index.js').SignFn} SignFn */
@@ -153,6 +155,15 @@ export class WebSocketProxyClient {
      * Sin `app`, como antes: recibe todo.
      */
     this.app = checkApp(options.app)
+
+    /**
+     * ¿ES UN BUZÓN? (websocket-proxy ≥ 1.13.0). `false` en una conexión de CONSULTA, corta, que
+     * se identifica para que se sepa quién habla pero no es donde la app recibe (el iframe de
+     * identidad pidiéndole algo a la bóveda, un sondeo). El proxio no le entrega nada por pubkey
+     * ni le vacía la cola; lo que va a su token le llega igual. Sin esto se tragaba lo que iba al
+     * messenger y lo daba por entregado (smoke:messenger-ladder, 2026-12-09).
+     */
+    this.inbox = options.inbox !== false
 
     /**
      * MI llave de cifrado, la pública. Con ella puesta, `identify` anuncia al proxio
@@ -327,13 +338,18 @@ export class WebSocketProxyClient {
 
     this._rtc = this.enableWebRTC ? new WebRTCManager({
       getSelfToken: () => this.token,
-      signalSend: (to, payload) => this._proxySendOne(to, payload),
+      signalSend: (to, payload) => this._signalSend(to, payload),
       deliverMessage: (from, parsed, meta) => this._deliver(from, parsed, meta),
       emit: (event, ...args) => {
         // UN CANAL QUE SE CAE SE VUELVE A INTENTAR. Sin esto, el «un intento y no más» de
         // `_upgradeDirect` sería para siempre: una desconexión momentánea condenaría a ese
         // destinatario a ir por el proxio el resto de la vida del proceso.
         if (event === 'webrtc_close') this._rtcTried?.delete(args[0])
+        // Falló negociado con servidores ICE que ya no son los de ahora (llegó el TURN del perfil
+        // mientras negociaba): se vuelve a probar enseguida, no dentro de 2 min.
+        if (event === 'webrtc_stale_fail') { this._retryStale(); return }
+        // Si negociar por la red local no salió, el siguiente intento con ese token va por el proxio.
+        if (event === 'webrtc_timeout' && this._lanSig?.peerByToken(args[0])) this._lanSkip.set(args[0], Date.now())
         this._emit(event, ...args)
       },
       count: (dir, token, bytes, route) =>
@@ -355,7 +371,7 @@ export class WebSocketProxyClient {
     this._bleOption = options.bluetooth || null
     this._ble = this._bleOption ? new BluetoothManager({
       getSelfToken: () => this.token,
-      signalSend: (to, payload) => this._proxySendOne(to, payload),
+      signalSend: (to, payload) => this._signalSend(to, payload),
       deliverMessage: (from, parsed, meta) => this._deliver(from, parsed, meta),
       emit: (event, ...args) => this._emit(event, ...args),
       count: (dir, token, bytes, route) =>
@@ -366,6 +382,74 @@ export class WebSocketProxyClient {
     // LA RED LOCAL (docs/lan.md): anunciar y buscar por mDNS, solo en Node. Como el Bluetooth,
     // se pide a propósito (`lan: true`): anunciar le dice a la red que aquí hay algo.
     this._lanOption = !!options.lan
+    // SEÑALES POR LA RED LOCAL ENTRE MIEMBROS DEL ACTA (docs/senales-locales.md): con `lan: true`,
+    // la llave de cifrado del aparato y los miembros del acta (`accountMembers`). Sin los
+    // miembros no se enciende: hablar con alguien de fuera del acta va por el proxio.
+    /** @type {(() => Array<{ pub: string, encPub: string }> | Promise<Array<{ pub: string, encPub: string }>>) | null} */
+    this._accountMembers = typeof options.accountMembers === 'function' ? options.accountMembers : null
+    /** @type {import('./lan/signals.js').LanSignals | null} */
+    this._lanSig = null
+    /** @type {Promise<void> | null} */
+    this._lanSigStarting = null
+    /** @type {Map<string, number>} token → cuándo falló negociar por la red local */
+    this._lanSkip = new Map()
+    /** @type {Promise<void>} las señales salen en orden */
+    this._lanQueue = Promise.resolve()
+  }
+
+  /**
+   * Una señal (WebRTC o Bluetooth): por la red local si ese token es de un miembro del acta que
+   * está en ella, y si no por el proxio. Lo que no sale por la red local va por el proxio.
+   * @param {string} to @param {any} payload
+   */
+  _signalSend (to, payload) {
+    const lan = this._lanSig
+    const skipped = this._lanSkip.get(to)
+    if (lan && lan.peerByToken(to) && !(skipped && Date.now() - skipped < LAN_SKIP_MS)) {
+      this._lanQueue = this._lanQueue.then(async () => {
+        let ok = false
+        try { ok = await lan.sendSignal(to, payload) } catch (_) { ok = false }
+        if (!ok) this._proxySendOne(to, payload)
+      })
+      return
+    }
+    this._proxySendOne(to, payload)
+  }
+
+  /** Arranca (o, si ya está, repite el `hi` con el token nuevo) las señales por la red local. */
+  async _startLanSignals () {
+    if (!this._lanOption || !this._accountMembers || !this.myEncPrivateKey || !this.myPublickey) return
+    if (this._lanSig) { await this._lanSig.hi(); return }
+    if (this._lanSigStarting) return this._lanSigStarting
+    this._lanSigStarting = (async () => {
+      const mod = './lan/signals.js'
+      const { LanSignals } = await import(/* @vite-ignore */ mod)
+      const lan = new LanSignals({
+        myPub: /** @type {string} */ (this.myPublickey),
+        myEncPrivateKey: /** @type {CryptoKey} */ (this.myEncPrivateKey),
+        members: /** @type {any} */ (this._accountMembers),
+        myToken: () => this.token,
+        app: this.app || null,
+        samePubkey,
+        onPeer: (/** @type {string} */ pub, /** @type {{ token: string | null }} */ info) => {
+          if (info.token) this._tokenPubkeys.set(info.token, pub)
+        },
+        onSignal: (/** @type {string} */ pub, /** @type {string | null} */ token, /** @type {any} */ body) => {
+          if (!token || !body || typeof body !== 'object') return
+          this._tokenPubkeys.set(token, pub)
+          if (this._rtc && body.t === RTC_TAG) {
+            Promise.resolve().then(() => this._prepareWebRTC()).then(() => this._rtc?.handleIncoming(token, body)).catch(() => {})
+          } else if (body.t === BLE_TAG) {
+            this._ble?.handleIncoming(token, body)
+          }
+        }
+      })
+      await lan.start()
+      this._lanSig = lan
+    })().catch((err) => {
+      this._emit('error', { type: 'lan_unavailable', error: err })
+    }).finally(() => { this._lanSigStarting = null })
+    return this._lanSigStarting
   }
 
   // ---------- public API ----------
@@ -539,6 +623,7 @@ export class WebSocketProxyClient {
       clearTimeout(this._turnTimer)
       this._turnTimer = null
     }
+    if (this._lanSig) { this._lanSig.stop(); this._lanSig = null }
     if (this._rtc) this._rtc.closeAll()
     if (this._ble) this._ble.stop().catch(() => {})
     if (this.ws) {
@@ -589,6 +674,11 @@ export class WebSocketProxyClient {
     if (options.transport) this.setTransport(options.transport)
     else if (options.sealing?.transport && !this._transport) this.setTransport(options.sealing.transport)
     if (options.myEncPrivateKey) this.myEncPrivateKey = options.myEncPrivateKey
+    // Los miembros del acta pueden llegar después de crear el cliente (el singleton lo crea otro).
+    if (typeof options.accountMembers === 'function') {
+      this._accountMembers = options.accountMembers
+      if (this.myPublickey && this.token) this._startLanSignals().catch(() => {})
+    }
     if (options.myEncPub) this.myEncPub = options.myEncPub
     if (typeof options.encPubResolver === 'function') this.encPubResolver = options.encPubResolver
 
@@ -1929,6 +2019,7 @@ export class WebSocketProxyClient {
     /** @type {Frame} */
     const msg = { type: 'identify', data, signature }
     if (this.app) msg.app = this.app
+    if (!this.inbox) msg.inbox = false
     if (cert) msg.cert = cert // "una identidad": el proxy bindea este token también bajo tu maestra M
     // Acta de perfil: el proxy la verifica (va firmada) y bindea también el `profileId`, así
     // escribirle a la PERSONA llega a cualquiera de sus dispositivos. Ver acta-de-perfil.md.
@@ -1939,6 +2030,7 @@ export class WebSocketProxyClient {
     // el saludo tampoco sale (el proxio no reparte a una conexión sin identidad).
     this.myPublickey = data.publickey
     if (this._rtc && data.publickey) done.then(() => this._profileIce()).catch(() => {})
+    if (this._accountMembers && data.publickey) done.then(() => this._startLanSignals()).catch(() => {})
     // ANUNCIAR LA LLAVE DE CIFRADO, y por detrás. Identificarse es lo que da dirección a
     // esta identidad; anunciar su llave es lo que hace que alguien pueda sellarle sin
     // haberla emparejado antes. Va después y sin bloquear, como TURN: esperar a esto
@@ -2009,9 +2101,21 @@ export class WebSocketProxyClient {
     // En Node el relevo va con su dirección IPv4 ya escrita (ver `pinTurnToIPv4`).
     const turnServers = await pinTurnToIPv4(res.iceServers)
     this._rtc.setIceServers([...turnServers, ...DEFAULT_ICE_SERVERS])
+    // El primer intento de canal directo suele salir antes que estas credenciales (smoke
+    // messenger-ladder, 2026-12-09: el mensaje llegaba a los 25 s, el TURN a los 30 s). Lo que ya
+    // falló sin relevo se vuelve a negociar con él.
+    this._retryStale()
     // Renovar con margen antes de que caduquen (mínimo 30 s entre renovaciones).
     later(() => { this._profileIce().catch(() => {}) }, Math.max(30000, (res.expires || 0) - Date.now() - 60000))
     return true
+  }
+
+  /** Vuelve a negociar los pares que fallaron con una lista de servidores ICE anterior. */
+  _retryStale () {
+    const stale = this._rtc?.takeStaleFailed() || []
+    if (!stale.length) return
+    for (const t of stale) this._rtcTried?.delete(t)
+    this._upgradeDirect(stale)
   }
 
   /**
@@ -2101,7 +2205,14 @@ export class WebSocketProxyClient {
   async _sendViaMailbox (pks, m, { peerEncPub, pilar = false, ...opts } = {}) {
     const transport = this._transport
     if (typeof transport?.mailbox !== 'function') throw needsDirectOrConfig(m.len, m.bin)
-    const notice = await postToMailbox(/** @type {any} */ (transport), m.whole, { fetchImpl: this._fetch })
+    // El transporte del perfil existe pero su cajón no tiene buzón (`no-mailbox`, o la bóveda no
+    // dio el cajón: `no-transport-permission`): para quien manda es lo mismo que no tener nada
+    // configurado, y el contrato de eso es `needs-direct-or-config` (las apps lo esperan para
+    // decir «espera un camino directo» en vez de reintentar para siempre). La causa va dentro.
+    const notice = await postToMailbox(/** @type {any} */ (transport), m.whole, { fetchImpl: this._fetch }).catch((/** @type {any} */ e) => {
+      if (e?.code !== 'no-mailbox' && e?.code !== 'no-transport-permission') throw e
+      throw Object.assign(needsDirectOrConfig(m.len, m.bin), { cause: e })
+    })
     await this.sendSealed(pks, notice, { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts })
   }
 
@@ -2587,7 +2698,10 @@ export class WebSocketProxyClient {
           this._tokenPubkeys.set(from, from_publickey)
         }
         if (this._rtc && parsed && parsed.t === RTC_TAG) {
-          this._rtc.handleIncoming(from, parsed)
+          // En Node la implementación se carga perezosa: una oferta que llega antes la necesita.
+          const rtc = this._rtc
+          if (resolvePeerConnection()) rtc.handleIncoming(from, parsed)
+          else this._prepareWebRTC().then(() => rtc.handleIncoming(from, parsed)).catch(() => {})
           break
         }
         // La señalización del Bluetooth tampoco sube a la app, haya Bluetooth o no.
@@ -2767,6 +2881,7 @@ export class WebSocketProxyClient {
       bluetooth: !!this._ble?.available,
       // El relevo: null si nunca se pidió; si no, activo o por qué no (`code`, `retryAt`).
       turn: this._turn ? { ...this._turn } : null,
+      lanSignals: this._lanSig ? { ...this._lanSig.stats, peers: this._lanSig.peers.size } : null,
       since: t.since,
       proxy: { ...t.proxy },
       peers

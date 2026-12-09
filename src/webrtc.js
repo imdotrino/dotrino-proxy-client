@@ -70,6 +70,9 @@ let _PCLookedUp = false
  *   closing?: boolean,
  *   busy?: number,
  *   failedAt?: number,
+ *   iceGen?: number,
+ *   sid?: string,
+ *   remoteSid?: string,
  *   negTimer?: ReturnType<typeof setTimeout> | null,
  * }} PeerState
  */
@@ -228,7 +231,25 @@ export class WebRTCManager {
     if (this.acceptFrom && !this.acceptFrom(from)) return false
     // Cerrado: una señal que llega tarde no abre una conexión que ya nadie va a cerrar.
     if (this.closed) return true
-    const peer = this._ensurePeer(from)
+    // CADA INTENTO LLEVA SU `sid`. Si la otra punta abandonó su conexión y empieza otra (le falló,
+    // o le llegó el TURN del perfil), su oferta nueva no puede caer sobre la conexión vieja de
+    // este lado: ICE conecta, pero el DTLS espera la huella de antes y el canal no abre nunca
+    // (smoke messenger-ladder, 2026-12-09, escenario cloudflare). Una oferta o un `start` de un
+    // intento nuevo, o de quien ya dimos por fallido, cierra el par viejo y empieza uno limpio.
+    // Una respuesta trae el `sid` del intento que contesta a nuestra oferta: vale. Candidatos de
+    // un intento que no es el vigente son restos: se tiran. Sin `sid` (versiones de antes), lo de
+    // siempre.
+    const sid = typeof parsed.sid === 'string' ? parsed.sid : null
+    const fresh = parsed.kind === 'start' || (parsed.kind === 'sdp' && parsed.sdp?.type === 'offer')
+    let peer = this.peers.get(from)
+    if (peer && fresh && (peer.failed || (sid && peer.remoteSid && sid !== peer.remoteSid))) {
+      this.closePeer(from)
+      peer = undefined
+    } else if (peer && sid && peer.remoteSid && sid !== peer.remoteSid && parsed.kind === 'ice') {
+      return true
+    }
+    peer = peer || this._ensurePeer(from)
+    if (sid) peer.remoteSid = sid
     this._handleSignal(peer, parsed).catch((e) => {
       this.emit('error', { type: 'webrtc_signal', error: e, peer: from })
     })
@@ -257,7 +278,10 @@ export class WebRTCManager {
         return false
       }
     }
-    if (!peer.negotiating && !peer.failed) this._startNegotiation(peer).catch(() => {})
+    // Sin implementación todavía (Node la carga perezosa, `loadNodePeerConnection`) no se arranca
+    // aquí: fallaría y el par quedaría «fallido» 2 min. Lo arranca quien sube de escalón, que la
+    // carga antes (`_upgradeDirect` en el cliente).
+    if (!peer.negotiating && !peer.failed && resolvePeerConnection()) this._startNegotiation(peer).catch(() => {})
     return false
   }
 
@@ -269,7 +293,7 @@ export class WebRTCManager {
    */
   _peerFor (to) {
     const old = this.peers.get(to)
-    if (old?.failed && Date.now() - (old.failedAt || 0) >= RETRY_AFTER_FAIL_MS) this.closePeer(to)
+    if (old?.failed && ((old.iceGen || 0) !== (this.iceGen || 0) || Date.now() - (old.failedAt || 0) >= RETRY_AFTER_FAIL_MS)) this.closePeer(to)
     return this._ensurePeer(to)
   }
 
@@ -377,7 +401,26 @@ export class WebRTCManager {
    * @param {RTCIceServer[]} list
    */
   setIceServers (list) {
-    if (Array.isArray(list) && list.length) this.iceServers = list
+    if (!Array.isArray(list) || !list.length) return
+    // Cada lista distinta es una generación: un par negociado con una lista vieja que falla no
+    // espera `RETRY_AFTER_FAIL_MS`, porque con la nueva (p. ej. el TURN del perfil, que llega
+    // segundos después de arrancar) puede salir.
+    if (JSON.stringify(list) !== JSON.stringify(this.iceServers)) this.iceGen = (this.iceGen || 0) + 1
+    this.iceServers = list
+  }
+
+  /**
+   * Los pares que fallaron con una lista de servidores ICE anterior a la de ahora: se cierran y se
+   * devuelven, para volver a negociarlos ya con la nueva.
+   * @returns {string[]}
+   */
+  takeStaleFailed () {
+    /** @type {string[]} */
+    const out = []
+    for (const [to, peer] of this.peers) {
+      if (peer.failed && (peer.iceGen || 0) !== (this.iceGen || 0)) { this.closePeer(to); out.push(to) }
+    }
+    return out
   }
 
   /**
@@ -427,6 +470,8 @@ export class WebRTCManager {
       ignoreOffer: false,
       negotiating: false,
       failed: false,
+      sid: Math.random().toString(36).slice(2, 12),
+      iceGen: this.iceGen || 0,
       polite: this._isPolite(remoteToken),
       pendingCandidates: [],
       openWaiters: []
@@ -583,11 +628,13 @@ export class WebRTCManager {
     peer.openWaiters = []
     const err = new Error('WebRTC failed')
     for (const w of waiters) w.reject(err)
+    // Con la lista de servidores ICE de ahora no se probó: que quien lleva la escalera reintente ya.
+    if ((peer.iceGen || 0) !== (this.iceGen || 0)) this.emit('webrtc_stale_fail', peer.remote)
   }
 
   /** @param {PeerState} peer @param {RtcSignal} body */
   _signal (peer, body) {
-    this.signalSend(peer.remote, { t: RTC_TAG, ...body })
+    this.signalSend(peer.remote, { t: RTC_TAG, sid: peer.sid, ...body })
   }
 
   /** @param {PeerState} peer @param {any} msg */
