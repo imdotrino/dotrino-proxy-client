@@ -39,6 +39,7 @@ const L = (es, en) => ({ es, en })
 export default {
   id: 'transport.signal',
   concern: 'transport.signal',
+  order: ['lanSignals', 'peerInLan', 'lanTimedOut', 'lanSendOk', 'proxyConnected'],
   title: L('Señales de WebRTC/Bluetooth: red local o proxio', 'WebRTC/Bluetooth signals: local network or proxy'),
   describe: L('Por dónde va la negociación que abre un canal directo. Si no llega, no se abre el canal (transport.route).',
     'Which way the negotiation that opens a direct channel goes. If it does not arrive, the channel does not open (transport.route).'),

@@ -115,6 +115,8 @@ export default {
     'sendSealed (por llave) y sendSealedTo (por token) a UN destinatario. Están todos los estados que intervienen, también los que el código no mira: esos salen como «cualquiera». «Dónde está» no lo sabe el pilar (el socket local lo elige hoy la terminal, fuera de aquí).',
     'sendSealed (by key) and sendSealedTo (by token) to ONE recipient. Every state involved is here, also the ones the code ignores: those show as «any». The pillar does not know «where» (the local socket is picked by the terminal today, outside this).'),
   concern: 'transport.route',
+  // Cómo se lee el árbol: primero qué canal hay abierto, después el tamaño, y así.
+  order: ['rtcChannel', 'ble', 'size', 'addressing', 'proxyConnected', 'peerOnline', 'directArrives', 'mailbox', 'payload', 'peerBinary', 'proxyBinary', 'rtcAvailable', 'bleAvailable', 'turnConfigured', 'where'],
   // Lo que delata que un código elige camino por su cuenta, fuera de esta función.
   signals: [
     { pattern: String.raw`\bnet\.(connect|createConnection|createServer)\(`, why: L('abre un socket local: elige el escalón 1 por su cuenta', 'opens a local socket: picks step 1 on its own') },
