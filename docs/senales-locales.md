@@ -146,7 +146,7 @@ formato de paquete que las señales, en el puerto 47769 del mismo grupo.
   `hi` a su dirección. Desde ahí, todo es unicast.
 - `stop()` deja terminar lo que se está mandando: la bóveda cierra la invitación justo al contestar
   el alta, y cerrar en seco cortaba el certificado a medias.
-- **Acuse y reenvío (0.60.1).** UDP pierde y desordena paquetes cuando la máquina va cargada. Cada
+- **Acuse y reenvío (0.60.2).** UDP pierde y desordena paquetes cuando la máquina va cargada. Cada
   mensaje lleva acuse; sin él, se manda entero otra vez (hasta 8 veces, con espera creciente), y el
   que recibe junta los trozos y no entrega dos veces. Los paquetes se atienden en orden, y el
   antirrepetición acepta un `n` desordenado que no se vio (ventana de 4096). Sin esto, un trozo

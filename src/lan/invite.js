@@ -240,8 +240,9 @@ export class LanInvite {
           const b = await this._seal({ t: 'msg', from: this.id, to, n: ++this.n, id, i, of: pieces, d: text.slice(i * PIECE, (i + 1) * PIECE) })
           await this._send(b, r.addr, r.port)
         }
+        // SIN unref: un envío a la espera de acuse mantiene vivo el proceso (tiene tope: TRIES).
         let t
-        await Promise.race([ack, new Promise((resolve) => { t = setTimeout(resolve, RETRY_MS * (tryN + 1)); t.unref?.() })])
+        await Promise.race([ack, new Promise((resolve) => { t = setTimeout(resolve, RETRY_MS * (tryN + 1)) })])
         clearTimeout(t)
       }
     } finally { this._acks.delete(id) }
