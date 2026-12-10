@@ -463,6 +463,8 @@ export class WebSocketProxyClient {
   readonly bluetoothAvailable: boolean
   /** Start the local socket now (docs/socket-local.md); `identify` does it on its own. Needs `local`. */
   startLocal (me: { publickey: string, sign: SignFn }): Promise<void>
+  /** Whether that key is on THIS machine, with a local channel open (or opened now). */
+  isLocal (pubkey: string): Promise<boolean>
   /** Announces `{kind, data}` until the returned function is called. Throws `no-bluetooth`. */
   announceBluetooth (kind: string, data: string): () => void
   /** What devices around announce with that `kind`. Works without the proxy. Throws `no-bluetooth`. */

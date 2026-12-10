@@ -142,3 +142,14 @@ test('la llave de cifrado de quien está en esta máquina sale de su saludo, sin
     assert.equal(enc, b.c.myEncPub)
   } finally { a.c.close(); b.c.close() }
 })
+
+test('isLocal dice si esa llave está en esta máquina', { skip: process.platform === 'win32' }, async () => {
+  const dir = tmpDir()
+  const a = await client(dir)
+  const b = await client(dir)
+  const far = await identity()
+  try {
+    assert.equal(await a.c.isLocal(b.me.publickey), true)
+    assert.equal(await a.c.isLocal(far.publickey), false)
+  } finally { a.c.close(); b.c.close() }
+})

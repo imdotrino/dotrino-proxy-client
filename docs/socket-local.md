@@ -59,6 +59,7 @@ pasa el paso 3 (`local_fail`).
 - Marcos: 4 bytes de largo + 1 de tipo (control, texto, bytes), hasta 4 MB. Lo grande va en partes
   (parts.js) como por cualquier canal directo.
 
+- `isLocal(llave)`: si esa llave está en esta máquina con canal local (0.62.2).
 - `encPubOf(llave)`: si esa llave tiene socket aquí, su llave de cifrado sale de su saludo local
   (firmada por ella), sin preguntar al proxio (0.62.1).
 - `acceptDirectFrom` **no se aplica** al socket: existe porque negociar WebRTC o Bluetooth es

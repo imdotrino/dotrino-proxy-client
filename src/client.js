@@ -578,6 +578,17 @@ export class WebSocketProxyClient {
     return this._localStarting
   }
 
+  /**
+   * ¿ESA LLAVE ESTÁ EN ESTA MÁQUINA, con canal local abierto (o que se abre ahora)? Para lo que
+   * solo tiene sentido en la misma máquina (la huella de un proceso que la bóveda mira en `/proc`).
+   * @param {string} pubkey
+   * @returns {Promise<boolean>}
+   */
+  async isLocal (pubkey) {
+    if (!this._local?.available) return false
+    return !!(await this._local.open(pubkey))
+  }
+
   /** Lo que digo de mí al abrir un canal local: lo mismo que en el saludo, y mi llave de cifrado firmada. */
   async _localHello () {
     const me = /** @type {{ publickey: string, sign: SignFn }} */ (this._localSelf)
