@@ -109,6 +109,8 @@ export class LocalManager {
     this.server = null
     /** @type {string | null} */
     this.myId = null
+    /** @type {Set<Conn>} conexiones que todavía se están identificando: `stop` también las corta */
+    this.handshaking = new Set()
   }
 
   get available () { return !!this.adapter }
@@ -118,15 +120,20 @@ export class LocalManager {
     this.adapter = adapter
     const { publickey } = this.o.self()
     this.myId = await localId(publickey)
-    this.server = await adapter.listen(this.myId, (conn) => { this._serve(conn).catch((e) => { this.o.emit('local_fail', null, e); conn.close() }) })
+    this.server = await adapter.listen(this.myId, (conn) => { this._serve(conn).catch((e) => { if (this.adapter) this.o.emit('local_fail', null, e); conn.close() }) })
   }
 
   async stop () {
+    // `adapter = null` PRIMERO: una conexión que termina de identificarse después de esto se
+    // corta en `_opened` en vez de quedar registrada en un gestor parado, que recibiría y se
+    // tragaría lo que le manden (lo cazó la bóveda alojada: cada sesión dejaba una así).
+    this.adapter = null
     this.server?.close()
     this.server = null
+    for (const conn of this.handshaking) conn.close()
+    this.handshaking.clear()
     for (const p of this.peers.values()) p.conn.close()
     this.peers.clear()
-    this.adapter = null
   }
 
   /** ¿Está esa llave en esta máquina? Mira el socket, no conecta. @param {string} pubkey */
@@ -156,7 +163,7 @@ export class LocalManager {
     const inflight = this.opening.get(id)
     if (inflight) return inflight
     const p = this._dial(id, pubkey).catch((e) => {
-      this.o.emit('local_fail', pubkey, e)
+      if (this.adapter) this.o.emit('local_fail', pubkey, e)
       return null
     }).finally(() => this.opening.delete(id))
     this.opening.set(id, p)
@@ -166,6 +173,7 @@ export class LocalManager {
   /** @param {string} id @param {string} pubkey @returns {Promise<string | null>} */
   async _dial (id, pubkey) {
     const conn = await /** @type {LocalAdapter} */ (this.adapter).connect(id)
+    if (!this.adapter) { conn.close(); throw new Error('local: stopped') }
     const hs = this._handshake(conn)
     const mine = nonce()
     hs.send({ t: 'hi', nonce: mine })
@@ -185,7 +193,7 @@ export class LocalManager {
     hs.send({ ...(await this._me(hi.nonce)), nonce: mine })
     const them = await hs.next()
     if (them.t !== 'me' || !(await this._proves(them, mine))) throw new Error('local: bad signature from the caller')
-    this._opened(conn, hs, them.hello)
+    await this._opened(conn, hs, them.hello)
   }
 
   /** Mi saludo, firmado sobre el reto de la otra punta. @param {string} theirNonce */
@@ -210,6 +218,7 @@ export class LocalManager {
    * @param {Conn} conn
    */
   _handshake (conn) {
+    this.handshaking.add(conn)
     /** @type {any[]} */
     const queue = []
     /** @type {((m: any) => void) | null} */
@@ -226,7 +235,7 @@ export class LocalManager {
       if (waiter) { const w = waiter; waiter = null; fail = null; w(m) } else queue.push(m)
     })
     conn.onData((b) => { try { read(b) } catch (e) { conn.close() } })
-    conn.onClose(() => { closed = true; if (fail) fail(new Error('local: closed during the handshake')) })
+    conn.onClose(() => { closed = true; this.handshaking.delete(conn); if (fail) fail(new Error('local: closed during the handshake')) })
     return {
       /** @param {any} m */
       send: (m) => conn.write(frame(T_CONTROL, enc.encode(canonicalStringify(m)))),
@@ -254,6 +263,8 @@ export class LocalManager {
     // El token: el del proxio si la otra punta tiene uno (así es la MISMA dirección por todos los
     // caminos), y si no, uno propio de este canal.
     const token = typeof hello.token === 'string' && hello.token ? hello.token : `local:${await localId(hello.publickey)}`
+    this.handshaking.delete(conn)
+    if (!this.adapter) { conn.close(); throw new Error('local: stopped') }
     const old = this.peers.get(token)
     if (old && old.conn !== conn) old.conn.close()
     /** @type {LocalPeer} */

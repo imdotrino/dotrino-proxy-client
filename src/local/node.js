@@ -46,6 +46,9 @@ function wrap (s) {
   s.on('data', (b) => { for (const cb of data) cb(new Uint8Array(b.buffer, b.byteOffset, b.length)) })
   s.on('close', () => { for (const cb of closes) cb() })
   s.on('error', () => s.destroy())
+  // NO MANTIENE VIVO EL PROCESO: un canal local abierto no es trabajo pendiente. Lo que se
+  // escribe sí cuenta mientras sale (la escritura en curso mantiene vivo el bucle).
+  s.unref()
   return {
     write: (b) => { if (!s.destroyed) s.write(b) },
     onData: (cb) => { data.push(cb) },
@@ -96,6 +99,8 @@ export function openLocalNode ({ dir, platform = process.platform } = {}) {
     async listen (id, onConn) {
       ensureDir(base, platform)
       const server = net.createServer((s) => onConn(wrap(s)))
+      // Escuchar por si alguien de esta máquina llama no es razón para no terminar.
+      server.unref()
       if (win) {
         const name = `\\\\.\\pipe\\dotrino-local-${crypto.randomBytes(16).toString('hex')}`
         await new Promise((resolve, reject) => { server.once('error', reject); server.listen(name, () => resolve(undefined)) })

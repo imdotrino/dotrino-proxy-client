@@ -153,3 +153,32 @@ test('isLocal dice si esa llave está en esta máquina', { skip: process.platfor
     assert.equal(await a.c.isLocal(far.publickey), false)
   } finally { a.c.close(); b.c.close() }
 })
+
+test('un canal que termina de abrirse después de stop() no queda registrado', { skip: process.platform === 'win32' }, async () => {
+  const dir = tmpDir()
+  const adapter = openLocalNode({ dir })
+  /** @param {{ publickey: string, sign: any }} me @param {any[]} got */
+  const manager = (me, got) => new LocalManager({
+    self: () => ({ publickey: me.publickey, sign: me.sign, hello: async () => ({ publickey: me.publickey, token: null }) }),
+    verify: verifyData, samePubkey, onPeer: () => {}, deliverMessage: (t, m) => got.push(m), emit: () => {},
+  })
+  // A tarda en firmar su saludo: lo paramos mientras B espera que conteste.
+  const a = await identity()
+  /** @type {() => void} */
+  let release = () => {}
+  const held = new Promise((resolve) => { release = () => resolve(undefined) })
+  const slowA = { publickey: a.publickey, sign: async (/** @type {any} */ d) => { await held; return a.sign(d) } }
+  const gotA = []
+  const A = manager(slowA, gotA)
+  const B = manager(await identity(), [])
+  await A.start(adapter)
+  await B.start(adapter)
+  const opening = B.open(a.publickey)
+  await until(() => A.handshaking.size === 1)
+  await A.stop()
+  release()
+  assert.equal(await opening, null, 'B no se queda con un canal hacia un gestor parado')
+  assert.equal(A.peers.size, 0)
+  assert.equal(A.handshaking.size, 0)
+  await B.stop()
+})
