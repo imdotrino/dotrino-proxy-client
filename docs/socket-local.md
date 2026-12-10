@@ -71,10 +71,12 @@ pasa el paso 3 (`local_fail`).
 `local_open (token, pubkey)`, `local_close (token)`, `local_fail (pubkey | null, error)`, y en
 `error`: `local_unavailable`, `local_encpub`.
 
-## Al parar (0.62.3)
+## Al parar (0.62.4)
 
 - `stop()` corta también las conexiones que todavía se están identificando. Antes, una que
   terminaba el saludo después de `stop()` quedaba registrada en un gestor parado y se tragaba
   lo que le mandaban (cada sesión de la bóveda alojada dejaba una).
-- El socket y sus conexiones no mantienen vivo el proceso (`unref`): escuchar no es trabajo
-  pendiente. Lo que se está escribiendo sí cuenta hasta que sale.
+- Escuchar y un canal ya abierto no mantienen vivo el proceso (`unref`): no son trabajo
+  pendiente. El saludo sí (se espera una respuesta), y lo que se escribe cuenta hasta que sale.
+  0.62.3 soltaba también el saludo y un proceso que esperaba la respuesta terminaba antes: no
+  usar 0.62.3.

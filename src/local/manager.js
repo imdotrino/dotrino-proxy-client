@@ -32,7 +32,7 @@ const T_CONTROL = 0
 const T_TEXT = 1
 const T_BYTES = 2
 
-/** @typedef {{ write: (b: Uint8Array) => void, onData: (cb: (b: Uint8Array) => void) => void, onClose: (cb: () => void) => void, close: () => void, pending?: () => number }} Conn */
+/** @typedef {{ write: (b: Uint8Array) => void, onData: (cb: (b: Uint8Array) => void) => void, onClose: (cb: () => void) => void, close: () => void, idle?: () => void, pending?: () => number }} Conn */
 /** @typedef {{ listen: (id: string, onConn: (c: Conn) => void) => Promise<{ close: () => void }>, exists: (id: string) => boolean, connect: (id: string) => Promise<Conn> }} LocalAdapter */
 /** @typedef {{ publickey: string, token: string | null, app?: string | null, speaks?: string[], encpub?: any }} LocalHello */
 /** @typedef {{ token: string, pubkey: string, conn: Conn, hello: LocalHello }} LocalPeer */
@@ -265,6 +265,7 @@ export class LocalManager {
     const token = typeof hello.token === 'string' && hello.token ? hello.token : `local:${await localId(hello.publickey)}`
     this.handshaking.delete(conn)
     if (!this.adapter) { conn.close(); throw new Error('local: stopped') }
+    conn.idle?.()
     const old = this.peers.get(token)
     if (old && old.conn !== conn) old.conn.close()
     /** @type {LocalPeer} */

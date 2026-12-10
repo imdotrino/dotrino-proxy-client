@@ -594,6 +594,8 @@ export interface LocalConn {
   onData(cb: (bytes: Uint8Array) => void): void
   onClose(cb: () => void): void
   close(): void
+  /** The channel is open: from now on it does not keep the process alive. */
+  idle?(): void
   pending?(): number
 }
 export interface LocalAdapter {

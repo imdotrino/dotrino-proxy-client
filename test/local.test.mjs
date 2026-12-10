@@ -182,3 +182,35 @@ test('un canal que termina de abrirse después de stop() no queda registrado', {
   assert.equal(A.handshaking.size, 0)
   await B.stop()
 })
+
+test('escuchar y tener un canal abierto no mantienen vivo el proceso', { skip: process.platform === 'win32' }, async () => {
+  const dir = tmpDir()
+  const src = new URL('../src/', import.meta.url).href
+  const code = `
+    import { WebSocketProxyClient, makeEncKeypair } from '${src}index.js'
+    import { openLocalNode } from '${src}local/node.js'
+    import { canonicalStringify } from '${src}canonical.js'
+    const mk = async () => {
+      const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify'])
+      const jwk = await crypto.subtle.exportKey('jwk', kp.publicKey)
+      const publickey = JSON.stringify({ kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y })
+      const sign = async (d) => Buffer.from(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, new TextEncoder().encode(canonicalStringify(d)))).toString('base64')
+      const enc = await makeEncKeypair()
+      const c = new WebSocketProxyClient({ url: 'ws://127.0.0.1:1', autoReconnect: false, local: openLocalNode({ dir: ${JSON.stringify(dir)} }), myEncPub: enc.encPub, myEncPrivateKey: enc.privateKey })
+      await c.startLocal({ publickey, sign })
+      return { c, publickey }
+    }
+    const a = await mk(); const b = await mk()
+    if (!(await a.c.isLocal(b.publickey))) throw new Error('no channel')
+    console.log('open')
+  `
+  const child = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] })
+  let out = ''
+  child.stdout.on('data', (d) => { out += d })
+  const exit = await new Promise((resolve) => {
+    const t = setTimeout(() => { child.kill('SIGKILL'); resolve('hung') }, 8000)
+    child.on('exit', (c) => { clearTimeout(t); resolve(c) })
+  })
+  assert.equal(out.trim(), 'open')
+  assert.equal(exit, 0, 'el proceso termina solo')
+})
