@@ -24,7 +24,7 @@ function fakeNet () {
         on (ev, cb) { handlers[ev] = cb; return s },
         once (ev, cb) { return s },
         off () { return s },
-        bind (port, cb) { s.port = port; socks.push(s); cb() },
+        bind (port, cb) { s.port = port || 50000 + socks.length; socks.push(s); cb() },  // 0 = uno efímero, como el sistema
         setMulticastTTL () {}, setMulticastLoopback () {}, setMulticastInterface () {},
         addMembership (g) { s.groups.add(g) },
         unref () {},

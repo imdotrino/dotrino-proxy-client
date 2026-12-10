@@ -131,6 +131,15 @@ Orden para la señalización: socket de la máquina → red local (UDP) → huel
 - Dos aparatos en redes distintas, con el proxio cortado para las señales: se encuentran por la
   huella del buzón y conectan (directo o por el TURN del perfil).
 
+## Un puerto propio para enviar (0.61.2)
+
+En el puerto del grupo (47768) escuchan todos los procesos de la máquina —la bóveda y la terminal en
+el mismo PC—, y Linux entrega lo unicast a uno solo: la respuesta a un `hi` o una señal le llegaba
+al que no era. Ahora cada uno envía TODO desde un socket propio (puerto efímero) y escucha en los
+dos: como se contesta al puerto de origen, las respuestas vuelven solo a él. Además los paquetes se
+atienden en orden y el antirrepetición usa ventana (4096), como el canal de emparejar. Lo destapó la
+prueba de interoperabilidad de `dotrino-native` (Kotlin contra este JS en la misma máquina).
+
 ## Emparejar en la red local (0.60.0)
 
 > Dueño, 2026-12-09: *«una de las únicas comunicaciones que debería aceptarse en red local que no

@@ -18,6 +18,8 @@ const WINDOW_MS = 10 * 60_000
 const TAG = 8
 const PIECE = 1000
 const MAX_PACKET = 60_000
+/** Ventana del antirrepetición: UDP desordena, y exigir `n` creciente tiraba paquetes buenos. */
+const REPLAY_WINDOW = 4096
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
@@ -103,7 +105,7 @@ export function unpack (buf) {
 
 /**
  * @typedef {{ pub: string, encPub: string }} Member
- * @typedef {{ pub: string, keys: { send: { aes: CryptoKey, mac: CryptoKey }, recv: { aes: CryptoKey, mac: CryptoKey } }, addr: string | null, port: number, token: string | null, app: string | null, seen: number, lastN: number, parts: Map<number, { of: number, got: Map<number, string>, at: number }> }} Peer
+ * @typedef {{ pub: string, keys: { send: { aes: CryptoKey, mac: CryptoKey }, recv: { aes: CryptoKey, mac: CryptoKey } }, addr: string | null, port: number, token: string | null, app: string | null, seen: number, lastN: number, seenN: Set<number>, parts: Map<number, { of: number, got: Map<number, string>, at: number }> }} Peer
  */
 
 export class LanSignals {
@@ -130,6 +132,10 @@ export class LanSignals {
     this.peers = new Map()
     this.n = Date.now() * 1000
     this.sock = null
+    /** El socket propio, del que sale todo (ver `start`). */
+    this.usock = null
+    /** Los paquetes se atienden EN ORDEN (en paralelo, uno posterior tapaba al anterior). */
+    this._queue = Promise.resolve()
     this.timer = null
     this.addrs = /** @type {string[]} */ ([])
     this.stats = { sent: 0, received: 0, dropped: 0 }
@@ -150,12 +156,29 @@ export class LanSignals {
     try { sock.setMulticastLoopback(true) } catch (_) {}
     for (const a of this.addrs) { try { sock.addMembership(this.group, a) } catch (_) {} }
     if (!this.addrs.length) { try { sock.addMembership(this.group) } catch (_) {} }
+    const onMsg = (/** @type {Uint8Array} */ buf, /** @type {{ address: string, port: number }} */ rinfo) => {
+      const b = new Uint8Array(buf)
+      this._queue = this._queue.then(() => this._onPacket(b, rinfo)).catch(() => { this.stats.dropped++ })
+    }
     sock.on('error', () => {})
-    sock.on('message', (/** @type {Uint8Array} */ buf, /** @type {{ address: string, port: number }} */ rinfo) => {
-      this._onPacket(new Uint8Array(buf), rinfo).catch(() => { this.stats.dropped++ })
-    })
+    sock.on('message', onMsg)
     sock.unref?.()
     this.sock = sock
+    // TODO SALE DE UN PUERTO PROPIO (0.61.2). En el del grupo escuchan todos los procesos de la
+    // máquina (la bóveda y la terminal, `reuseAddr`), y Linux entrega lo unicast a uno solo: la
+    // respuesta a un `hi` o una señal le llegaba al que no era. Como se contesta al puerto de
+    // origen, saliendo de este las respuestas vuelven aquí y a nadie más.
+    const usock = dgram.createSocket({ type: 'udp4' })
+    await new Promise((resolve, reject) => {
+      usock.once('error', reject)
+      usock.bind(0, () => { usock.off('error', reject); resolve(undefined) })
+    }).catch((e) => { try { sock.close() } catch (_) {} throw Object.assign(new Error(`lan: cannot listen for local signals (${e.code || e.message})`), { code: 'no-lan' }) })
+    try { usock.setMulticastTTL(1) } catch (_) {}
+    try { usock.setMulticastLoopback(true) } catch (_) {}
+    usock.on('error', () => {})
+    usock.on('message', onMsg)
+    usock.unref?.()
+    this.usock = usock
     await this.hi()
     this.timer = setInterval(() => { this.hi().catch(() => {}) }, HI_EVERY_MS)
     this.timer.unref?.()
@@ -165,7 +188,9 @@ export class LanSignals {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
     try { this.sock?.close() } catch (_) {}
+    try { this.usock?.close() } catch (_) {}
     this.sock = null
+    this.usock = null
   }
 
   /** Los miembros con su llave de pareja (se calcula una vez por miembro). */
@@ -177,7 +202,7 @@ export class LanSignals {
       if (!m?.pub || !m?.encPub || this.o.samePubkey(m.pub, this.o.myPub)) continue
       let p = this.peers.get(m.pub)
       if (!p) {
-        p = { pub: m.pub, keys: await pairKeys(this.o.myEncPrivateKey, m.encPub, this.o.myPub, m.pub), addr: null, port: this.port, token: null, app: null, seen: 0, lastN: 0, parts: new Map() }
+        p = { pub: m.pub, keys: await pairKeys(this.o.myEncPrivateKey, m.encPub, this.o.myPub, m.pub), addr: null, port: this.port, token: null, app: null, seen: 0, lastN: 0, seenN: new Set(), parts: new Map() }
         this.peers.set(m.pub, p)
       }
       out.push(p)
@@ -189,7 +214,7 @@ export class LanSignals {
 
   /** @param {Uint8Array} bytes @param {string} [addr] @param {number} [port] */
   _send (bytes, addr, port) {
-    const sock = this.sock
+    const sock = this.usock || this.sock
     if (!sock) return Promise.resolve()
     this.stats.sent++
     if (addr) return new Promise((r) => sock.send(bytes, port || this.port, addr, () => r(undefined)))
@@ -260,8 +285,12 @@ export class LanSignals {
         try {
           body = JSON.parse(dec.decode(await subtle().decrypt({ name: 'AES-GCM', iv: e.iv, additionalData: e.tag }, p.keys.recv.aes, e.ct)))
         } catch (_) { this.stats.dropped++; continue }
-        if (typeof body?.n !== 'number' || body.n <= p.lastN) { this.stats.dropped++; continue }
-        p.lastN = body.n
+        if (typeof body?.n !== 'number' || body.n <= p.lastN - REPLAY_WINDOW || p.seenN.has(body.n)) { this.stats.dropped++; continue }
+        p.seenN.add(body.n)
+        if (body.n > p.lastN) {
+          p.lastN = body.n
+          if (p.seenN.size > REPLAY_WINDOW) for (const n of p.seenN) if (n <= p.lastN - REPLAY_WINDOW) p.seenN.delete(n)
+        }
         this.stats.received++
         this._onBody(p, body, rinfo)
         break
