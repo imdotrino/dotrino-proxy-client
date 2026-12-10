@@ -19,7 +19,9 @@ import { GROUP, sealEntry, unpack, tagFor } from './signals.js'
 
 export const INVITE_PORT = 47769
 const WINDOW_MS = 10 * 60_000
-const HI_MS = 1_000
+/** El aparato pregunta por la bóveda cada 250 ms: en docker el primer `who` no recibía respuesta y,
+ * a un segundo por pregunta, el alta se iba por el proxio antes de ver a la bóveda. */
+const HI_MS = 250
 const PIECE = 1000
 const MAX_PIECES = 256
 const MAX_PACKET = 60_000
@@ -143,7 +145,7 @@ export class LanInvite {
       this.usock = usock
     }
     if (this.role === 'guest') {
-      // El aparato no está en el grupo (escucha en su propio puerto): pregunta `who` cada segundo
+      // El aparato no está en el grupo (escucha en su propio puerto): pregunta `who` cada 250 ms
       // hasta que la bóveda le contesta con un `hi` a su dirección.
       const who = () => this.hostId ? Promise.resolve() : this._seal({ t: 'who', from: this.id, n: ++this.n }).then((b) => this._send(b))
       await who()

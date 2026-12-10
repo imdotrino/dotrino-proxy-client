@@ -142,7 +142,7 @@ formato de paquete que las señales, en el puerto 47769 del mismo grupo.
 
 - **La bóveda** (`host`) escucha el grupo en 47769 y contesta desde un puerto suyo: en 47769 pueden
   escuchar varias bóvedas de la misma máquina, y Linux entrega lo unicast a una sola.
-- **El aparato** (`guest`) pregunta `who` al grupo cada segundo hasta que la bóveda le contesta
+- **El aparato** (`guest`) pregunta `who` al grupo cada 250 ms (0.61.1; antes cada segundo, y en docker el alta se iba por el proxio) hasta que la bóveda le contesta
   `hi` a su dirección. Desde ahí, todo es unicast.
 - `stop()` deja terminar lo que se está mandando: la bóveda cierra la invitación justo al contestar
   el alta, y cerrar en seco cortaba el certificado a medias.
