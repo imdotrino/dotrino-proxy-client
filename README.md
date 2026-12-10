@@ -222,6 +222,21 @@ solo y no se reintenta; un fallo de otro tipo (la bóveda apagada, la red) se re
 
 `enableTurn()` y `getTurnCredentials()` (el TURN que daba el proxio) **ya no existen**.
 
+## Socket local (0.62.0+)
+
+Escalón 1 del transporte: la otra punta está en ESTA máquina. Cada cliente con `local: true` (solo
+Node) escucha en un socket con el nombre de su llave, en una carpeta que solo abre su usuario, y al
+conectar las dos puntas se identifican firmando. Antes de mandar algo sellado a una llave que tiene
+socket aquí, el canal se abre y el mensaje va por él, **sin proxio**. Detalle:
+[`docs/socket-local.md`](./docs/socket-local.md).
+
+```js
+const client = new WebSocketProxyClient({ url, local: true })
+await client.identifyAs({ publickey, sign })      // empieza a escuchar
+// sin proxio: await client.startLocal({ publickey, sign })
+await client.routeTo(token)                       // 'socket' cuando va por ahí
+```
+
 ## Bluetooth (0.41.0+)
 
 Escalón del transporte entre WebRTC directo y TURN: dos aparatos cerca hablan sin nadie en

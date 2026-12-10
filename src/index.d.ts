@@ -45,6 +45,12 @@ export interface WebSocketProxyClientOptions {
    */
   bluetooth?: boolean | BluetoothAdapter
   /**
+   * The local socket (docs/socket-local.md), step 1 of the ladder: the other end is on THIS
+   * machine. `true` = Unix sockets / Windows named pipes (Node only); an object is an adapter of
+   * your own. It starts when the client identifies (it signs with that key), or with `startLocal`.
+   */
+  local?: boolean | LocalAdapter
+  /**
    * Announce and discover on the local network by mDNS (docs/lan.md), Node only. Off by default,
    * like Bluetooth: announcing tells the network something is there.
    */
@@ -236,10 +242,10 @@ export interface ScheduledPush {
 }
 
 /** Por dónde va una conexión. `connecting`: por el proxio mientras se negocia WebRTC; `failed`: WebRTC no salió. */
-export type TrafficRoute = 'proxy' | 'connecting' | 'failed' | 'direct' | 'turn' | 'webrtc' | 'bluetooth'
+export type TrafficRoute = 'proxy' | 'connecting' | 'failed' | 'socket' | 'direct' | 'turn' | 'webrtc' | 'bluetooth'
 
 /** Bytes de payload (UTF-8) por el camino por el que pasaron. */
-export interface TrafficByPath { proxy: number; direct: number; turn: number; webrtc: number; bluetooth: number }
+export interface TrafficByPath { proxy: number; socket: number; direct: number; turn: number; webrtc: number; bluetooth: number }
 
 export interface PeerTraffic {
   token: string | null
@@ -455,6 +461,8 @@ export class WebSocketProxyClient {
   isWebRTCOpen (token: string): boolean
   /** Bluetooth is on in this client (option `bluetooth`, and an adapter that started). */
   readonly bluetoothAvailable: boolean
+  /** Start the local socket now (docs/socket-local.md); `identify` does it on its own. Needs `local`. */
+  startLocal (me: { publickey: string, sign: SignFn }): Promise<void>
   /** Announces `{kind, data}` until the returned function is called. Throws `no-bluetooth`. */
   announceBluetooth (kind: string, data: string): () => void
   /** What devices around announce with that `kind`. Works without the proxy. Throws `no-bluetooth`. */
@@ -577,3 +585,17 @@ export function turnProvider(vars: TransportVars | null | undefined): 'cloudflar
 export function iceServersFrom(vars: TransportVars, opts?: { who?: string; ttl?: number; now?: number; fetchImpl?: typeof fetch }): Promise<{ iceServers: ProfileIceServer[]; expires: number }>
 export function mailboxConfig(vars: TransportVars | null | undefined): { bucket: string; keyId: string; secret: string; region: string; endpoint: string; ttlH: number } | null
 export function mailboxUrlsFrom(vars: TransportVars, opts?: { now?: number; key?: string }): Promise<{ put: string; get: string; key: string; expires: number }>
+
+/** The local socket adapter (src/local/manager.js). */
+export interface LocalConn {
+  write(bytes: Uint8Array): void
+  onData(cb: (bytes: Uint8Array) => void): void
+  onClose(cb: () => void): void
+  close(): void
+  pending?(): number
+}
+export interface LocalAdapter {
+  listen(id: string, onConn: (conn: LocalConn) => void): Promise<{ close(): void }>
+  exists(id: string): boolean
+  connect(id: string): Promise<LocalConn>
+}

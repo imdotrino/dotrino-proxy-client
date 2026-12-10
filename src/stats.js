@@ -46,10 +46,10 @@ export function utf8Length (s) {
 /** @typedef {keyof TrafficByPath} TrafficPath */
 
 /** @type {TrafficPath[]} */
-export const PATHS = ['proxy', 'direct', 'turn', 'webrtc', 'bluetooth']
+export const PATHS = ['proxy', 'socket', 'direct', 'turn', 'webrtc', 'bluetooth']
 
 /** @returns {TrafficByPath} */
-const zeros = () => ({ proxy: 0, direct: 0, turn: 0, webrtc: 0, bluetooth: 0 })
+const zeros = () => ({ proxy: 0, socket: 0, direct: 0, turn: 0, webrtc: 0, bluetooth: 0 })
 
 export class TrafficStats {
   constructor () {

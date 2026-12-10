@@ -29,7 +29,7 @@ import { listTransports, PATHS } from './stats.js'
  * @returns {TrafficByPath}
  */
 const sum = (peers, dir) => {
-  const t = { proxy: 0, direct: 0, turn: 0, webrtc: 0, bluetooth: 0 }
+  const t = { proxy: 0, socket: 0, direct: 0, turn: 0, webrtc: 0, bluetooth: 0 }
   for (const p of peers) for (const k of PATHS) t[k] += p[dir][k]
   return t
 }

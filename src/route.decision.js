@@ -11,13 +11,13 @@
 import { DIRECT_PART_CHARS, DIRECT_PART_BYTES, PROXY_PART_CHARS, PROXY_PART_BYTES } from './parts.js'
 
 /** @typedef {'direct-part' | 'proxy-part' | 'bigger'} SizeClass */
-/** @typedef {'rtc-direct' | 'bluetooth' | 'rtc-turn' | 'none'} Channel */
+/** @typedef {'socket' | 'rtc-direct' | 'bluetooth' | 'rtc-turn' | 'none'} Channel */
 /**
  * @typedef {object} RouteSituation
  * @property {'token' | 'pubkey'} addressing  por token (sendSealedTo) o por llave (sendSealed)
  * @property {SizeClass} size
  * @property {'text' | 'bytes'} payload
- * @property {'same-machine' | 'same-lan' | 'internet' | null} where  dónde está la otra punta (el cliente no lo sabe: null)
+ * @property {boolean} localAvailable   socket local encendido en este cliente (`local: true`, Node)
  * @property {boolean} proxyConnected   conectado al proxio
  * @property {boolean} rtcAvailable     WebRTC encendido en este cliente
  * @property {boolean} bleAvailable     Bluetooth encendido y con adaptador
@@ -31,7 +31,7 @@ import { DIRECT_PART_CHARS, DIRECT_PART_BYTES, PROXY_PART_CHARS, PROXY_PART_BYTE
  */
 /**
  * @typedef {object} RouteOutcome
- * @property {'rtc-direct' | 'bluetooth' | 'rtc-turn' | 'first-direct' | 'proxy' | 'mailbox' | 'none'} route
+ * @property {'socket' | 'rtc-direct' | 'bluetooth' | 'rtc-turn' | 'first-direct' | 'proxy' | 'mailbox' | 'none'} route
  * @property {boolean} parts        sale troceado
  * @property {boolean} waitsDirect  espera a que se abra un canal directo antes de mandar
  * @property {boolean} upgrade      sale ya y abre un canal directo para la próxima, sin esperar
@@ -40,8 +40,8 @@ import { DIRECT_PART_CHARS, DIRECT_PART_BYTES, PROXY_PART_CHARS, PROXY_PART_BYTE
  */
 
 /**
- * El mejor canal abierto, en el orden de la escalera (docs/bluetooth.md §1).
- * @param {{ rtcChannel: 'none' | 'direct' | 'turn', ble: boolean }} s
+ * El mejor canal abierto, en el orden de la escalera (CLAUDE.md, «el camino más directo»).
+ * @param {{ socket: boolean, rtcChannel: 'none' | 'direct' | 'turn', ble: boolean }} s
  * @returns {Channel}
  */
 export function bestChannel (s) {
@@ -49,16 +49,17 @@ export function bestChannel (s) {
 }
 
 /**
- * EL ORDEN ENTRE CANALES ABIERTOS, como decisión propia: directo, Bluetooth, TURN.
- * @param {{ rtcChannel: 'none' | 'direct' | 'turn', ble: boolean }} s
+ * EL ORDEN ENTRE CANALES ABIERTOS, como decisión propia: socket local, WebRTC directo, Bluetooth, TURN.
+ * @param {{ socket: boolean, rtcChannel: 'none' | 'direct' | 'turn', ble: boolean }} s
  * @returns {{ best: Channel }}
  */
 export function decideChannel (s) {
   return { best: pickChannel(s) }
 }
 
-/** @param {{ rtcChannel: 'none' | 'direct' | 'turn', ble: boolean }} s @returns {Channel} */
+/** @param {{ socket: boolean, rtcChannel: 'none' | 'direct' | 'turn', ble: boolean }} s @returns {Channel} */
 function pickChannel (s) {
+  if (s.socket) return 'socket'
   if (s.rtcChannel === 'direct') return 'rtc-direct'
   if (s.ble) return 'bluetooth'
   if (s.rtcChannel === 'turn') return 'rtc-turn'
@@ -125,11 +126,11 @@ const route = {
   id: 'transport.route',
   title: L('Escalera de transporte: por dónde sale un mensaje sellado', 'Transport ladder: which way a sealed message goes'),
   describe: L(
-    'sendSealed (por llave) y sendSealedTo (por token) a UN destinatario. Están todos los estados que intervienen, también los que el código no mira: esos salen como «cualquiera». «Dónde está» no lo sabe el pilar (el socket local lo elige hoy la terminal, fuera de aquí).',
-    'sendSealed (by key) and sendSealedTo (by token) to ONE recipient. Every state involved is here, also the ones the code ignores: those show as «any». The pillar does not know «where» (the local socket is picked by the terminal today, outside this).'),
+    'sendSealed (por llave) y sendSealedTo (por token) a UN destinatario. Están todos los estados que intervienen, también los que el código no mira: esos salen como «cualquiera». Si la otra punta está en esta máquina, el canal local se abre antes de decidir (_openLocal), y sale como «socket local».',
+    'sendSealed (by key) and sendSealedTo (by token) to ONE recipient. Every state involved is here, also the ones the code ignores: those show as «any». If the other end is on this machine, the local channel is opened before deciding (_openLocal) and shows as «local socket».'),
   concern: 'transport.route',
   // Cómo se lee el árbol: primero qué canal hay abierto, después el tamaño, y así.
-  order: ['channel', 'size', 'addressing', 'proxyConnected', 'peerOnline', 'directArrives', 'mailbox', 'payload', 'peerBinary', 'proxyBinary', 'rtcAvailable', 'bleAvailable', 'turnConfigured', 'where'],
+  order: ['channel', 'size', 'addressing', 'proxyConnected', 'peerOnline', 'directArrives', 'mailbox', 'payload', 'peerBinary', 'proxyBinary', 'localAvailable', 'rtcAvailable', 'bleAvailable', 'turnConfigured'],
   // Lo que delata que un código elige camino por su cuenta, fuera de esta función.
   signals: [
     { pattern: String.raw`\bnet\.(connect|createConnection|createServer)\(`, why: L('abre un socket local: elige el escalón 1 por su cuenta', 'opens a local socket: picks step 1 on its own') },
@@ -143,11 +144,7 @@ const route = {
     addressing: { source: L('quien llama: sendSealedTo (token) o sendSealed (llave)', 'the caller: sendSealedTo (token) or sendSealed (key)'), label: L('Dirigido por', 'Addressed by'), values: ['token', 'pubkey'], valueLabels: { token: 'token', pubkey: L('llave', 'key') } },
     size: { source: 'client.js: _measure + sizeClass', label: L('Tamaño', 'Size'), values: ['direct-part', 'proxy-part', 'bigger'], valueLabels: { 'direct-part': '≤ 48 KB', 'proxy-part': '≤ 768 KB', bigger: '> 768 KB' } },
     payload: { source: 'client.js: _measure (hasBinary)', label: L('Contenido', 'Content'), values: ['text', 'bytes'], valueLabels: { text: L('texto', 'text'), bytes: L('bytes (archivo)', 'bytes (file)') } },
-    where: { source: L('nadie: el pilar no lo sabe', 'nobody: the pillar does not know'),
-      label: L('Dónde está la otra punta (el pilar no lo sabe)', 'Where the other end is (the pillar does not know)'),
-      values: ['same-machine', 'same-lan', 'internet'],
-      valueLabels: { 'same-machine': L('esta máquina', 'this machine'), 'same-lan': L('misma red', 'same network'), internet: 'internet' },
-    },
+    localAvailable: { source: L('opción `local: true` de quien crea el cliente (Node)', '`local: true` option of whoever creates the client (Node)'), label: L('Socket local encendido aquí', 'Local socket on here'), values: [true, false], valueLabels: yesNo },
     proxyConnected: { source: 'client.js: _proxyOpen', label: L('Conectado al proxio', 'Connected to the proxy'), values: [true, false], valueLabels: yesNo },
     rtcAvailable: { source: L('opción enableWebRTC de quien crea el cliente; en Node, @dotrino/webrtc instalado', 'enableWebRTC option of whoever creates the client; in Node, @dotrino/webrtc installed'), label: L('WebRTC disponible aquí', 'WebRTC available here'), values: [true, false], valueLabels: yesNo },
     bleAvailable: { source: L('opción `bluetooth: true` de quien crea el cliente + adaptador', '`bluetooth: true` option of whoever creates the client + adapter'), label: L('Bluetooth disponible aquí', 'Bluetooth available here'), values: [true, false], valueLabels: yesNo },
@@ -156,8 +153,8 @@ const route = {
     channel: {
       source: L('el mejor canal abierto con ese aparato', 'the best channel open with that device'),
       from: [{ decision: 'transport.channel', output: 'best' }],
-      label: L('Qué canal hay abierto', 'Which channel is open'), values: ['rtc-direct', 'bluetooth', 'rtc-turn', 'none'],
-      valueLabels: { 'rtc-direct': L('WebRTC directo', 'direct WebRTC'), bluetooth: 'Bluetooth', 'rtc-turn': 'WebRTC TURN', none: L('ninguno', 'none') },
+      label: L('Qué canal hay abierto', 'Which channel is open'), values: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn', 'none'],
+      valueLabels: { socket: L('socket local', 'local socket'), 'rtc-direct': L('WebRTC directo', 'direct WebRTC'), bluetooth: 'Bluetooth', 'rtc-turn': 'WebRTC TURN', none: L('ninguno', 'none') },
     },
     peerOnline: { source: L('token = conectado; por llave, locate()', 'token = online; by key, locate()'), label: L('Destinatario conectado', 'Recipient online'), values: [true, false], valueLabels: yesNo },
     peerBinary: { source: L('saludo de la otra punta (speaks)', 'greeting of the other end (speaks)'), label: L('Destinatario entiende bytes', 'Recipient takes bytes'), values: [true, false], valueLabels: yesNo },
@@ -167,9 +164,9 @@ const route = {
   outputs: {
     route: {
       label: L('Camino', 'Route'),
-      values: ['rtc-direct', 'bluetooth', 'rtc-turn', 'first-direct', 'proxy', 'mailbox', 'none'],
+      values: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn', 'first-direct', 'proxy', 'mailbox', 'none'],
       valueLabels: {
-        'rtc-direct': L('WebRTC directo', 'direct WebRTC'), bluetooth: 'Bluetooth', 'rtc-turn': 'WebRTC TURN',
+        socket: L('socket local', 'local socket'), 'rtc-direct': L('WebRTC directo', 'direct WebRTC'), bluetooth: 'Bluetooth', 'rtc-turn': 'WebRTC TURN',
         'first-direct': L('el directo que se abra', 'the direct one that opens'), proxy: L('proxio', 'proxy'),
         mailbox: L('buzón', 'mailbox'), none: L('no sale', 'not sent'),
       },
@@ -185,15 +182,15 @@ const route = {
   },
   impossible: [
     { addressing: 'token', peerOnline: false },                    // un token es una conexión viva
-    { peerOnline: false, channel: ['rtc-direct', 'bluetooth', 'rtc-turn'] },
+    { peerOnline: false, channel: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn'] },
+    { localAvailable: false, channel: 'socket' },                  // sin socket local no hay canal local
     { rtcAvailable: false, channel: ['rtc-direct', 'rtc-turn'] },  // sin WebRTC no hay canal WebRTC
     { bleAvailable: false, channel: 'bluetooth' },
     { turnConfigured: false, channel: 'rtc-turn' },                // sin TURN no hay canal por TURN
-    { where: 'same-machine', channel: 'rtc-turn' },                // en la misma máquina el ICE sale directo
     { directArrives: true, peerOnline: false },
     { directArrives: true, rtcAvailable: false, bleAvailable: false },
     // Con un canal ya abierto no hay nada que esperar: «se abre» no cambia nada.
-    { directArrives: true, channel: ['rtc-direct', 'bluetooth', 'rtc-turn'] },
+    { directArrives: true, channel: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn'] },
     // Lo que no lleva bytes no pregunta por bytes: se fija en «sí» para no duplicar filas.
     { payload: 'text', peerBinary: false }, { payload: 'text', proxyBinary: false },
   ],
@@ -204,10 +201,11 @@ const channelDecision = {
   id: 'transport.channel',
   concern: 'transport.channel',
   title: L('Qué canal directo se usa si hay varios abiertos', 'Which direct channel is used when several are open'),
-  describe: L('El orden de la escalera entre canales ya abiertos con un aparato: WebRTC directo, Bluetooth, WebRTC por TURN. client.js: _directFor.',
-    'The ladder order among channels already open with a device: direct WebRTC, Bluetooth, WebRTC via TURN. client.js: _directFor.'),
-  order: ['rtcChannel', 'ble'],
+  describe: L('El orden de la escalera entre canales ya abiertos con un aparato: socket local, WebRTC directo, Bluetooth, WebRTC por TURN. client.js: _directFor.',
+    'The ladder order among channels already open with a device: local socket, direct WebRTC, Bluetooth, WebRTC via TURN. client.js: _directFor.'),
+  order: ['socket', 'rtcChannel', 'ble'],
   inputs: {
+    socket: { source: 'local/manager.js', label: L('Canal local abierto (esta máquina)', 'Local channel open (this machine)'), values: [true, false], valueLabels: yesNo },
     rtcChannel: {
       source: 'webrtc.js', label: L('Canal WebRTC abierto', 'WebRTC channel open'), values: ['direct', 'turn', 'none'],
       valueLabels: { direct: L('directo', 'direct'), turn: L('por TURN', 'via TURN'), none: L('no', 'no') },
@@ -216,8 +214,8 @@ const channelDecision = {
   },
   outputs: {
     best: {
-      label: L('Se usa', 'Used'), values: ['rtc-direct', 'bluetooth', 'rtc-turn', 'none'],
-      valueLabels: { 'rtc-direct': L('WebRTC directo', 'direct WebRTC'), bluetooth: 'Bluetooth', 'rtc-turn': 'WebRTC TURN', none: L('ninguno', 'none') },
+      label: L('Se usa', 'Used'), values: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn', 'none'],
+      valueLabels: { socket: L('socket local', 'local socket'), 'rtc-direct': L('WebRTC directo', 'direct WebRTC'), bluetooth: 'Bluetooth', 'rtc-turn': 'WebRTC TURN', none: L('ninguno', 'none') },
     },
   },
   decide: decideChannel,
