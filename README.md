@@ -444,6 +444,12 @@ await client.connect()
 await client.identifyAs({ publickey: me.publickey, sign: (d) => identity.signData(d) })
 ```
 
+**Al reconectar se vuelve a identificar solo** (0.61.0): cada reconexión trae un token nuevo, y
+el pilar repite el último `identifyAs` antes de emitir `token` (evento `reidentified`, o
+`error` con `type: 'reidentify_failed'`). La app no tiene que escuchar `token` para eso; si lo
+hace igual, recibe la misma identificación y no se firma dos veces. Con `identify()` a mano
+(sobre ya firmado) no puede: no tiene con qué firmar el token nuevo.
+
 `identitySealing` es **el puente de la bóveda**, y viene en el pilar desde 0.21.0: en el
 navegador la privada de cifrado no está en la app —vive dentro del iframe y no sale—, así
 que sellar y abrir se delegan en `identity.encrypt` / `identity.decrypt`, que es la misma

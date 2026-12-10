@@ -79,6 +79,7 @@ const LAN_SKIP_MS = 2 * 60_000
  *   - 'channel_left'      (channel, token)            : peer unpublished
  *   - 'peer_disconnected' (token, channel?)           : peer dropped (with channel if it was published there)
  *   - 'peer_identity'     (token, publickey)          : that token said whose it is (helloTo)
+ *   - 'reidentified'      (token)                     : identified again on its own after a reconnect (identifyAs)
  *   - 'reconnecting'      (attempt, max)
  *   - 'reconnect_failed'  (attempts)
  */
@@ -282,6 +283,10 @@ export class WebSocketProxyClient {
     this._handlers = new Map()
     /** @type {Map<string, PendingRequest>} messageId -> { resolve, reject, timer } */
     this._pending = new Map()
+    /** Lo último que se pasó a `identifyAs`: con eso se vuelve a identificar al reconectar. @type {{ publickey: string, sign: (data: any) => Promise<any>, cert?: any, acta?: any } | null} */
+    this._identifyArgs = null
+    /** La identificación de la conexión actual (una por token). @type {{ token: string, publickey: string, cert?: any, acta?: any, promise: Promise<any> } | null} */
+    this._identifying = null
     this._nextId = 1
     /** @type {Map<string, TokenWatch>} messageId -> { token, sobre, peerPubkey, timer, queueFallback } */
     this._tokenWatch = new Map()
@@ -650,6 +655,7 @@ export class WebSocketProxyClient {
 
   close () {
     this._closed = true
+    this._identifyArgs = null
     this.autoReconnect = false
     unregisterTransport(this)
     if (this._reconnectTimer) {
@@ -2038,6 +2044,40 @@ export class WebSocketProxyClient {
     if (typeof sign !== 'function') throw new Error('identifyAs requires sign(data)')
     if (!publickey) throw new Error('identifyAs requires publickey')
     if (!this.token) throw new Error('identifyAs: not connected yet (no token)')
+    // SE RECUERDA CÓMO IDENTIFICARSE, para hacerlo solo en cada reconexión (ver `_reidentify`).
+    // Sin esto cada app tenía que acordarse de escuchar `token` y volver a firmar; la que no se
+    // acordaba quedaba conectada SIN identidad tras un reinicio del proxio, y lo que mandaba
+    // llegaba sin remitente: la bóveda lo descartaba y del otro lado se veía «no respondió»
+    // (extensión de contraseñas, 2026-12-09).
+    this._identifyArgs = { publickey, sign, cert, acta }
+    // UNA identificación por conexión: si ya hay una para este token con la misma llave (la
+    // que el pilar lanzó al reconectar), la app que también la pide recibe esa misma.
+    const cur = this._identifying
+    if (cur && cur.token === this.token && cur.publickey === publickey && cur.cert === cert && cur.acta === acta) return cur.promise
+    const token = this.token
+    const promise = this._identifyAsNow({ publickey, sign, cert, acta })
+    const entry = { token, publickey, cert, acta, promise }
+    this._identifying = entry
+    // Un fallo no se reutiliza: el siguiente intento firma otra vez.
+    promise.catch(() => { if (this._identifying === entry) this._identifying = null })
+    return promise
+  }
+
+  /**
+   * Vuelve a identificarse con lo último que se pasó a `identifyAs`. Lo llama el pilar al
+   * recibir un token nuevo (reconexión), ANTES de avisar a la app con `token`.
+   */
+  _reidentify () {
+    const args = this._identifyArgs
+    if (!args || !this.token) return
+    this.identifyAs(args).then(
+      () => this._emit('reidentified', this.token),
+      (e) => this._emit('error', { type: 'reidentify_failed', error: e, code: codeOf(e) || 'reidentify-failed' })
+    )
+  }
+
+  /** @param {{ publickey: string, sign: (data: any) => Promise<any>, cert?: any, acta?: any }} args */
+  async _identifyAsNow ({ publickey, sign, cert, acta }) {
     // El `token` lo da el proxio al conectar y va firmado aquí dentro: es el reto de esta
     // conexión, y por eso este sobre no necesita otro. Lo que le faltaba era decir a quién
     // se lo estamos dando.
@@ -2718,6 +2758,9 @@ export class WebSocketProxyClient {
         /** Este nodo + los que conoce, sin repetidos. */
         this.knownNodes = /** @type {string[]} */ ([this.node, ...peers].filter((n, i, a) => n && a.indexOf(n) === i))
         this.token = /** @type {string} */ (this.instance)
+        // Antes de avisar a la app: si ella también llama `identifyAs` al oír `token`, se
+        // encuentra la identificación ya en marcha y no firma dos veces.
+        this._reidentify()
         this._emit('token', this.token)
         if (this._connectResolve) {
           this._connectResolve(/** @type {string} */ (this.token))

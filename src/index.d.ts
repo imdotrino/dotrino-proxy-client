@@ -153,6 +153,7 @@ export type ProxyEvent =
   | 'peer_identity'
   /** Ese token ya no es de esa identidad (se reconectó con otro): deja de usarlo. `(token, peerPubkey)`. */
   | 'token_gone'
+  | 'reidentified'
   | 'reconnecting'
   | 'reconnect_failed'
   | 'abuse_notice'
