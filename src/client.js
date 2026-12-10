@@ -6,6 +6,7 @@ import { BluetoothManager } from './ble/manager.js'
 import { BLE_TAG } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
 import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
+import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
@@ -880,9 +881,10 @@ export class WebSocketProxyClient {
    */
   _directFor (token) {
     const rtcOpen = !!this._rtc?.isOpen(token)
-    if (rtcOpen && this._rtc?.peers?.get(token)?.route !== 'turn') return this._rtc
-    if (this._ble?.isOpen(token)) return this._ble
-    if (rtcOpen) return this._rtc
+    const turn = rtcOpen && this._rtc?.peers?.get(token)?.route === 'turn'
+    const c = bestChannel({ rtcDirect: rtcOpen && !turn, ble: !!this._ble?.isOpen(token), rtcTurn: turn })
+    if (c === 'bluetooth') return this._ble
+    if (c === 'rtc-direct' || c === 'rtc-turn') return this._rtc
     return null
   }
 
@@ -1053,11 +1055,13 @@ export class WebSocketProxyClient {
       // LO GRANDE NO VA POR EL PROXIO (parts.js, dueño 2026-12-06): por canal directo con quien
       // esté conectado, o por el buzón del perfil. Se resuelve el camino de TODOS antes de mandar
       // nada: mandar a unos y fallar con otros deja a la app sin saber quién lo tiene.
+      // El camino lo decide la escalera (route.decision.js), no este código.
       const routes = await Promise.all(list.map(async (pk) => {
         const token = await this.locate(pk, { app: opts.app })
-        if (token && await this._waitDirect(token)) return { pk, token }
-        if (typeof this._transport?.mailbox === 'function') return { pk, token: null }
-        return null
+        const r = await this._decideRoute(token, m, 'pubkey')
+        if (r.route === 'mailbox') return { pk, token: null }
+        if (r.route === 'none' || r.route === 'proxy' || !token) return null
+        return { pk, token }
       }))
       if (routes.some((r) => !r)) throw needsDirectOrConfig(m.len, m.bin)
       const ok = /** @type {Array<{ pk: string, token: string | null }>} */ (routes)
@@ -1141,6 +1145,7 @@ export class WebSocketProxyClient {
     // mensaje del camino que toca sale en partes. El tamaño de parte lo decide el camino
     // de ahora: el canal directo admite mucho menos por mensaje que el proxio.
     const m = this._measure(payload)
+    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar)
     let direct = tokens.length === 1 && !!this._directFor(tokens[0])
     let size = m.bin ? (direct ? DIRECT_PART_BYTES : PROXY_PART_BYTES) : (direct ? DIRECT_PART_CHARS : PROXY_PART_CHARS)
     const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
@@ -1181,6 +1186,59 @@ export class WebSocketProxyClient {
       if (tokens.length === 1 && peerPubkey) await this._sendPiece(tokens[0], envelope, peerPubkey, queueFallback, relayFallback)
       else this.send(tokens, envelope)
     }
+  }
+
+  /**
+   * Sellar y mandar a UN token cuyo dueño se conoce, por el camino que decide la escalera
+   * (route.decision.js). Lo que la escalera dice es lo que se hace: aquí solo se ejecuta.
+   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar
+   */
+  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar) {
+    const r = await this._decideRoute(token, m, 'token')
+    if (r.route === 'none') throw needsDirectOrConfig(m.len, m.bin)
+    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar }); return }
+    if (m.bin) this._needPeerBinary([token])
+    if (m.bin && r.route === 'proxy') this._needBinaryProxy()
+    const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
+    // Entero: por el canal abierto, o por el proxio subiendo de escalón por debajo.
+    if (!r.parts) { this._sendToTokenOrQueue(token, await sealPiece(m.bin ? m.whole : payload), peerPubkey); return }
+    // En partes por el canal directo. Si el token muere a mitad, lo que quede iría a la cola por
+    // pubkey solo si el mensaje entero cabe ahí; si el canal se cae, lo que dice `ifChannelDrops`.
+    const size = m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS
+    const queueFallback = m.len <= (m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS)
+    const relayFallback = r.ifChannelDrops === 'proxy'
+    for (const piece of (m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size))) {
+      await this._sendPiece(token, await sealPiece(piece), peerPubkey, queueFallback, relayFallback)
+    }
+  }
+
+  /**
+   * Lo que sabe este cliente de un destinatario, en la forma que lee la escalera.
+   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing
+   * @returns {import('./route.decision.js').RouteSituation}
+   */
+  _routeFacts (token, m, addressing) {
+    // El mejor canal abierto lo dice `_directFor` (una sola fuente): basta con saber cuál es.
+    const d = token ? this._directFor(token) : null
+    const ble = !!d && d === this._ble
+    const turn = !!d && !ble && this._rtc?.peers?.get(/** @type {string} */ (token))?.route === 'turn'
+    return {
+      addressing, size: sizeClass(m), peerOnline: !!token, directArrives: false,
+      rtcDirect: !!d && !ble && !turn, rtcTurn: turn, ble,
+      mailbox: typeof this._transport?.mailbox === 'function',
+    }
+  }
+
+  /**
+   * La escalera, con la espera al canal directo cuando ella la pide.
+   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing
+   */
+  async _decideRoute (token, m, addressing) {
+    const r = decideRoute(this._routeFacts(token, m, addressing))
+    if (!r.waitsDirect || !token) return r
+    // Después de esperar, lo que cuenta es lo que hay abierto ahora.
+    await this._waitDirect(token)
+    return decideRoute(this._routeFacts(token, m, addressing))
   }
 
   /**
