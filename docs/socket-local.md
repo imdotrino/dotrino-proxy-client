@@ -59,6 +59,12 @@ pasa el paso 3 (`local_fail`).
 - Marcos: 4 bytes de largo + 1 de tipo (control, texto, bytes), hasta 4 MB. Lo grande va en partes
   (parts.js) como por cualquier canal directo.
 
+- `encPubOf(llave)`: si esa llave tiene socket aquí, su llave de cifrado sale de su saludo local
+  (firmada por ella), sin preguntar al proxio (0.62.1).
+- `acceptDirectFrom` **no se aplica** al socket: existe porque negociar WebRTC o Bluetooth es
+  parsear red de cualquiera. Al socket solo llega el mismo usuario, y el saludo ya probó quién es;
+  lo que pida pasa por la misma puerta de la app que lo que llega por el proxio.
+
 ## Eventos
 
 `local_open (token, pubkey)`, `local_close (token)`, `local_fail (pubkey | null, error)`, y en

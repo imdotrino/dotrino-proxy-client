@@ -131,3 +131,14 @@ test('la escalera prefiere el socket local a cualquier otro canal abierto', () =
   assert.equal(bestChannel({ socket: true, rtcChannel: 'direct', ble: true }), 'socket')
   assert.equal(bestChannel({ socket: false, rtcChannel: 'direct', ble: true }), 'rtc-direct')
 })
+
+test('la llave de cifrado de quien está en esta máquina sale de su saludo, sin proxio', { skip: process.platform === 'win32' }, async () => {
+  const dir = tmpDir()
+  const a = await client(dir)
+  const b = await client(dir)
+  try {
+    const enc = await a.c.encPubOf(b.me.publickey)
+    assert.equal(typeof enc, 'string')
+    assert.equal(enc, b.c.myEncPub)
+  } finally { a.c.close(); b.c.close() }
+})

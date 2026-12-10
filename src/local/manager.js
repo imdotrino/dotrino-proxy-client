@@ -109,8 +109,6 @@ export class LocalManager {
     this.server = null
     /** @type {string | null} */
     this.myId = null
-    /** Quien decide si se acepta a una llave (la política `acceptDirectFrom` del cliente). @type {((token: string, pubkey: string) => boolean) | null} */
-    this.acceptFrom = null
   }
 
   get available () { return !!this.adapter }
@@ -256,7 +254,6 @@ export class LocalManager {
     // El token: el del proxio si la otra punta tiene uno (así es la MISMA dirección por todos los
     // caminos), y si no, uno propio de este canal.
     const token = typeof hello.token === 'string' && hello.token ? hello.token : `local:${await localId(hello.publickey)}`
-    if (this.acceptFrom && !this.acceptFrom(token, hello.publickey)) { conn.close(); return null }
     const old = this.peers.get(token)
     if (old && old.conn !== conn) old.conn.close()
     /** @type {LocalPeer} */

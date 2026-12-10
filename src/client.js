@@ -410,10 +410,9 @@ export class WebSocketProxyClient {
       count: (dir, token, bytes, route) =>
         this._traffic.peer(dir, route, { token, pubkey: this._tokenPubkeys.get(token) || null }, bytes),
     }) : null
-    if (this._local && typeof options.acceptDirectFrom === 'function') {
-      const accept = options.acceptDirectFrom
-      this._local.acceptFrom = (/** @type {string} */ token) => accept(token)
-    }
+    // `acceptDirectFrom` NO se aplica aquí: existe porque negociar WebRTC/Bluetooth es parsear red
+    // de cualquiera; al socket solo llega el mismo usuario, y el saludo ya probó con firma quién es.
+    // Lo que se le pida pasa por la misma puerta que lo que llega por el proxio (la de la app).
     // LA RED LOCAL (docs/lan.md): anunciar y buscar por mDNS, solo en Node. Como el Bluetooth,
     // se pide a propósito (`lan: true`): anunciar le dice a la red que aquí hay algo.
     this._lanOption = !!options.lan
@@ -1902,6 +1901,13 @@ export class WebSocketProxyClient {
     }
     const cached = this._encPubs.get(publickey)
     if (cached) return cached
+    // SI ESA LLAVE ESTÁ EN ESTA MÁQUINA, su saludo local trae la llave de cifrado firmada: no hace
+    // falta preguntarle al proxio (que puede no estar).
+    if (this._local?.available) {
+      await this._openLocal([publickey])
+      const local = this._encPubs.get(publickey)
+      if (local) return local
+    }
     // Una pregunta en vuelo por llave: una sala de ocho manda ocho mensajes a la vez y
     // preguntaría ocho veces por lo mismo.
     const inflight = this._encPubInflight.get(publickey)
