@@ -133,6 +133,7 @@ function client ({ directory = new Map(), caps = ['encpub'], ...opts } = {}) {
   const c = new WebSocketProxyClient({ url: 'wss://x', enableWebRTC: false, ...opts })
   c.caps = caps
   c.sent = []
+  c._proxyOpen = () => true   // el proxio de mentira está «conectado»
   c._sendRaw = (msg) => {
     c.sent.push(msg)
     if (msg.type === 'enc-lookup') {

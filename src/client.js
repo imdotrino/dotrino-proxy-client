@@ -7,6 +7,7 @@ import { BLE_TAG } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
 import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
 import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
+import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
@@ -411,17 +412,22 @@ export class WebSocketProxyClient {
    * @param {string} to @param {any} payload
    */
   _signalSend (to, payload) {
+    // El camino lo decide signal.decision.js; aquí solo se ejecuta.
     const lan = this._lanSig
     const skipped = this._lanSkip.get(to)
-    if (lan && lan.peerByToken(to) && !(skipped && Date.now() - skipped < LAN_SKIP_MS)) {
+    const facts = {
+      lanSignals: !!lan, peerInLan: !!lan && !!lan.peerByToken(to),
+      lanTimedOut: !!skipped && Date.now() - skipped < LAN_SKIP_MS, proxyConnected: this._proxyOpen(),
+    }
+    if (decideSignal({ ...facts, lanSendOk: true }).tries === 'lan' && lan) {
       this._lanQueue = this._lanQueue.then(async () => {
         let ok = false
         try { ok = await lan.sendSignal(to, payload) } catch (_) { ok = false }
-        if (!ok) this._proxySendOne(to, payload)
+        if (!ok && decideSignal({ ...facts, proxyConnected: this._proxyOpen(), lanSendOk: false }).delivered === 'proxy') this._proxySendOne(to, payload)
       })
       return
     }
-    this._proxySendOne(to, payload)
+    if (decideSignal({ ...facts, lanSendOk: false }).delivered === 'proxy') this._proxySendOne(to, payload)
   }
 
   /**
@@ -882,7 +888,7 @@ export class WebSocketProxyClient {
   _directFor (token) {
     const rtcOpen = !!this._rtc?.isOpen(token)
     const turn = rtcOpen && this._rtc?.peers?.get(token)?.route === 'turn'
-    const c = bestChannel({ rtcDirect: rtcOpen && !turn, ble: !!this._ble?.isOpen(token), rtcTurn: turn })
+    const c = bestChannel({ rtcChannel: rtcOpen ? (turn ? 'turn' : 'direct') : 'none', ble: !!this._ble?.isOpen(token) })
     if (c === 'bluetooth') return this._ble
     if (c === 'rtc-direct' || c === 'rtc-turn') return this._rtc
     return null
@@ -1057,14 +1063,16 @@ export class WebSocketProxyClient {
       // nada: mandar a unos y fallar con otros deja a la app sin saber quién lo tiene.
       // El camino lo decide la escalera (route.decision.js), no este código.
       const routes = await Promise.all(list.map(async (pk) => {
+        const pre = decideRoute(this._routeFacts(null, m, 'pubkey', pk))
+        if (pre.error === 'NOT_CONNECTED') return pre   // sin proxio no se puede ni preguntar dónde está
         const token = await this.locate(pk, { app: opts.app })
-        const r = await this._decideRoute(token, m, 'pubkey')
-        if (r.route === 'mailbox') return { pk, token: null }
-        if (r.route === 'none' || r.route === 'proxy' || !token) return null
-        return { pk, token }
+        const r = await this._decideRoute(token, m, 'pubkey', pk)
+        if (r.error !== 'none') return r
+        return { pk, token: r.route === 'mailbox' ? null : token }
       }))
-      if (routes.some((r) => !r)) throw needsDirectOrConfig(m.len, m.bin)
-      const ok = /** @type {Array<{ pk: string, token: string | null }>} */ (routes)
+      const bad = routes.find((r) => 'error' in r)
+      if (bad) throw this._routeError(/** @type {any} */ (bad), m)
+      const ok = /** @type {Array<{ pk: string, token: string | null }>} */ (/** @type {unknown} */ (routes))
       for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar })
       // Los que van por el buzón comparten UNA subida: a cada uno solo le va el aviso.
       const byMailbox = ok.filter((r) => !r.token).map((r) => r.pk)
@@ -1077,12 +1085,18 @@ export class WebSocketProxyClient {
     // para siempre mientras solo hubiera texto. Ahora: si con esa llave hay UN canal directo
     // abierto y es de la app a la que va, sale por él; si no, sale por el proxio y la conexión
     // mejora por debajo (sin esperar a nada).
+    // Cada destinatario por donde diga la escalera; un error de cualquiera para todo antes de mandar.
     /** @type {Array<[string, string]>} */
     const viaDirect = []
-    for (const pk of list) {
+    const decided = list.map((pk) => {
       const t = this._directTokenFor(pk, opts.app)
-      if (t) viaDirect.push([pk, t])
-      else this._upgradeDirect(this._knownTokensOf(pk))
+      return { pk, t, r: decideRoute(this._routeFacts(t, m, 'pubkey', pk)) }
+    })
+    const failed = decided.find((d) => d.r.error !== 'none')
+    if (failed) throw this._routeError(failed.r, m)
+    for (const { pk, t, r } of decided) {
+      if (t && r.route !== 'proxy') viaDirect.push([pk, t])
+      else if (r.upgrade) this._upgradeDirect(this._knownTokensOf(pk))
     }
     for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar })
     if (viaDirect.length === list.length) return
@@ -1194,11 +1208,9 @@ export class WebSocketProxyClient {
    * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar
    */
   async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar) {
-    const r = await this._decideRoute(token, m, 'token')
-    if (r.route === 'none') throw needsDirectOrConfig(m.len, m.bin)
+    const r = await this._decideRoute(token, m, 'token', peerPubkey)
+    if (r.error !== 'none') throw this._routeError(r, m)
     if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar }); return }
-    if (m.bin) this._needPeerBinary([token])
-    if (m.bin && r.route === 'proxy') this._needBinaryProxy()
     const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
     // Entero: por el canal abierto, o por el proxio subiendo de escalón por debajo.
     if (!r.parts) { this._sendToTokenOrQueue(token, await sealPiece(m.bin ? m.whole : payload), peerPubkey); return }
@@ -1214,31 +1226,52 @@ export class WebSocketProxyClient {
 
   /**
    * Lo que sabe este cliente de un destinatario, en la forma que lee la escalera.
-   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing
+   * `where` no lo sabe el cliente (null): la escalera no lo mira, y la tabla lo enseña así.
+   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey]
    * @returns {import('./route.decision.js').RouteSituation}
    */
-  _routeFacts (token, m, addressing) {
+  _routeFacts (token, m, addressing, pubkey) {
     // El mejor canal abierto lo dice `_directFor` (una sola fuente): basta con saber cuál es.
     const d = token ? this._directFor(token) : null
     const ble = !!d && d === this._ble
     const turn = !!d && !ble && this._rtc?.peers?.get(/** @type {string} */ (token))?.route === 'turn'
+    const who = token || pubkey
     return {
-      addressing, size: sizeClass(m), peerOnline: !!token, directArrives: false,
-      rtcDirect: !!d && !ble && !turn, rtcTurn: turn, ble,
-      mailbox: typeof this._transport?.mailbox === 'function',
+      addressing, size: sizeClass(m), payload: m.bin ? 'bytes' : 'text', where: null,
+      proxyConnected: this._proxyOpen(),
+      rtcAvailable: !!this._rtc, bleAvailable: !!this._ble?.available,
+      turnConfigured: !!this._transport?.ice, mailbox: typeof this._transport?.mailbox === 'function',
+      rtcChannel: d && !ble ? (turn ? 'turn' : 'direct') : 'none', ble,
+      peerOnline: !!token, peerBinary: !who || this.speaks(who, 'binary') !== false,
+      proxyBinary: Array.isArray(this.caps) && this.caps.includes('binary'),
+      directArrives: false,
+    }
+  }
+
+  /**
+   * El error que decidió la escalera, con el mismo texto y código de siempre.
+   * @param {import('./route.decision.js').RouteOutcome} r @param {Measured} m
+   */
+  _routeError (r, m) {
+    switch (r.error) {
+      case 'needs-direct-or-config': return needsDirectOrConfig(m.len, m.bin)
+      case 'NOT_CONNECTED': return errorWithCode('WebSocket not connected', 'NOT_CONNECTED')
+      case 'peer-no-binary': return errorWithCode('the other side does not take binary messages (it needs @dotrino/proxy-client >= 0.36.0)', 'peer-no-binary')
+      case 'no-binary-support': return errorWithCode('this proxy does not take binary frames (it needs websocket-proxy >= 1.6.0)', 'no-binary-support')
+      default: return errorWithCode(`transport.route: unknown error ${r.error}`, 'route-unknown')
     }
   }
 
   /**
    * La escalera, con la espera al canal directo cuando ella la pide.
-   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing
+   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey]
    */
-  async _decideRoute (token, m, addressing) {
-    const r = decideRoute(this._routeFacts(token, m, addressing))
+  async _decideRoute (token, m, addressing, pubkey) {
+    const r = decideRoute(this._routeFacts(token, m, addressing, pubkey))
     if (!r.waitsDirect || !token) return r
     // Después de esperar, lo que cuenta es lo que hay abierto ahora.
     await this._waitDirect(token)
-    return decideRoute(this._routeFacts(token, m, addressing))
+    return decideRoute(this._routeFacts(token, m, addressing, pubkey))
   }
 
   /**
@@ -2941,21 +2974,25 @@ export class WebSocketProxyClient {
     }
   }
 
+  /** ¿Conectado al proxio? Una sola fuente: la lee `_sendRaw` y la escalera (route.decision.js). */
+  _proxyOpen () { return !!this.ws && this.ws.readyState === WebSocket.OPEN }
+
   /** @param {Frame} frame */
   _sendRaw (frame) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    const ws = this.ws
+    if (!ws || !this._proxyOpen()) {
       throw errorWithCode('WebSocket not connected', 'NOT_CONNECTED')
     }
     if (frame.message instanceof Uint8Array) {
       this._needBinaryProxy()
       const { message, ...header } = frame
       const bytes = encodeFrame(header, message)
-      this.ws.send(bytes)
+      ws.send(bytes)
       this._countOut(frame, bytes)
       return
     }
     const text = JSON.stringify(frame)
-    this.ws.send(text)
+    ws.send(text)
     this._countOut(frame, text)
   }
 

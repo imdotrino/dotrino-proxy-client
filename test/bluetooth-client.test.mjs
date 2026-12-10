@@ -33,6 +33,7 @@ async function pair () {
       setTimeout(() => other._handleFrame(JSON.stringify({ type: 'message', from: c.token, message })), 1)
     }
     c._sendRaw = (env) => { c.viaProxy.push(env); for (const t of env.to) deliver(t, env.message) }
+    c._proxyOpen = () => true   // el proxio de mentira está «conectado»
     c._proxySendOne = (to, payload) => deliver(to, JSON.stringify(payload))
   }
   await a._prepareBluetooth(); await b._prepareBluetooth()

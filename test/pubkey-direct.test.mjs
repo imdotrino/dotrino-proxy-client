@@ -23,6 +23,7 @@ function client () {
   const attempts = []
   const opened = new Set()
   c._sendRaw = (env) => viaProxy.push(env)
+  c._proxyOpen = () => true   // el proxio de mentira está «conectado»
   c._rtc = {
     trySend: (t, w) => { if (!opened.has(t)) return false; viaDirect.push(t); return true },
     isOpen: (t) => opened.has(t),

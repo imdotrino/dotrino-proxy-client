@@ -15,6 +15,7 @@ function client (opts = {}) {
   c.token = 'TOK'
   c._request = (msg) => { requests.push(msg); return Promise.resolve({ type: 'ok' }) }
   c._sendRaw = (msg) => { raw.push(msg) }
+  c._proxyOpen = () => true   // el proxio de mentira está «conectado»
   return { c, requests, raw }
 }
 

@@ -63,7 +63,8 @@
   },
   "dotrino": {
     "decisions": [
-      "src/route.decision.js"
+      "src/route.decision.js",
+      "src/signal.decision.js"
     ]
   }
 }

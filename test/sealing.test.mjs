@@ -16,6 +16,7 @@ setSealingPrimitives(await import('@dotrino/identity/content'))
 function fakeClient (opts = {}) {
   const c = new WebSocketProxyClient({ url: 'wss://x', enableWebRTC: false, ...opts })
   c._sendRaw = (msg) => { c._sent = msg }
+  c._proxyOpen = () => true   // el proxio de mentira está «conectado»
   return c
 }
 
