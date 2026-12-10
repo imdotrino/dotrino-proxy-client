@@ -1241,7 +1241,7 @@ export class WebSocketProxyClient {
       proxyConnected: this._proxyOpen(),
       rtcAvailable: !!this._rtc, bleAvailable: !!this._ble?.available,
       turnConfigured: !!this._transport?.ice, mailbox: typeof this._transport?.mailbox === 'function',
-      rtcChannel: d && !ble ? (turn ? 'turn' : 'direct') : 'none', ble,
+      channel: bestChannel({ rtcChannel: d && !ble ? (turn ? 'turn' : 'direct') : 'none', ble }),
       peerOnline: !!token, peerBinary: !who || this.speaks(who, 'binary') !== false,
       proxyBinary: Array.isArray(this.caps) && this.caps.includes('binary'),
       directArrives: false,
