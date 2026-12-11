@@ -1,6 +1,6 @@
 {
   "name": "@dotrino/proxy-client",
-  "version": "0.63.1",
+  "version": "0.64.0",
   "description": "Cliente WebSocket para el proxy de Dotrino (tokens, canales, firma ECDSA, Web Push)",
   "type": "module",
   "main": "src/index.js",
@@ -64,7 +64,8 @@
   "dotrino": {
     "decisions": [
       "src/route.decision.js",
-      "src/signal.decision.js"
+      "src/signal.decision.js",
+      "src/negotiate.decision.js"
     ]
   }
 }

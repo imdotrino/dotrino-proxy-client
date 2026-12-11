@@ -13,6 +13,7 @@
  */
 
 import { routeOf, utf8Length } from './stats.js'
+import { decideNegotiate } from './negotiate.decision.js'
 
 export const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -267,34 +268,43 @@ export class WebRTCManager {
    */
   trySend (to, payloadString) {
     if (this.closed) return false
-    const peer = this._peerFor(to)
-    if (usable(peer)) {
+    const { r, peer } = this._negotiate(to, 'send')
+    if (r.now === 'direct') {
       try {
         // `send` tiene una sobrecarga por tipo y no acepta la unión; el canal lleva las dos.
-        peer.dc.send(/** @type {string} */ (payloadString))
+        /** @type {RTCDataChannel} */ (peer.dc).send(/** @type {string} */ (payloadString))
         this.count?.('out', to, utf8Length(payloadString), peer.route || 'webrtc')
         return true
       } catch (_) {
         return false
       }
     }
-    // Sin implementación todavía (Node la carga perezosa, `loadNodePeerConnection`) no se arranca
-    // aquí: fallaría y el par quedaría «fallido» 2 min. Lo arranca quien sube de escalón, que la
-    // carga antes (`_upgradeDirect` en el cliente).
-    if (!peer.negotiating && !peer.failed && resolvePeerConnection()) this._startNegotiation(peer).catch(() => {})
     return false
   }
 
   /**
-   * EL PAR DE `to`, y si falló hace rato, uno nuevo. Un fallo no es para siempre: la otra punta
-   * pudo actualizarse o cambiar de red. Se vuelve a probar pasado `RETRY_AFTER_FAIL_MS`, no en
-   * cada mensaje, para no llenarle la cola de señales a quien no contesta.
-   * @param {string} to @returns {PeerState}
+   * QUÉ HACER CON EL PAR DE `to` cuando alguien quiere ir directo: lo decide `transport.negotiate`
+   * (negotiate.decision.js). Un fallo no es para siempre: pasado `RETRY_AFTER_FAIL_MS`, o con
+   * servidores ICE nuevos, se tira el par y se empieza otro; antes no, para no llenarle la cola de
+   * señales a quien no contesta.
+   * @param {string} to @param {'send' | 'connect'} asks
+   * @returns {{ r: import('./negotiate.decision.js').NegotiateOutcome, peer: PeerState }}
    */
-  _peerFor (to) {
+  _negotiate (to, asks) {
     const old = this.peers.get(to)
-    if (old?.failed && ((old.iceGen || 0) !== (this.iceGen || 0) || Date.now() - (old.failedAt || 0) >= RETRY_AFTER_FAIL_MS)) this.closePeer(to)
-    return this._ensurePeer(to)
+    const self = this.getSelfToken()
+    const r = decideNegotiate({
+      asks,
+      peer: !old ? 'none' : usable(old) ? 'open' : old.failed ? 'failed' : old.negotiating ? 'negotiating' : 'none',
+      failedAgo: old?.failed && Date.now() - (old.failedAt || 0) >= RETRY_AFTER_FAIL_MS ? 'old' : 'recent',
+      iceChanged: !!old?.failed && (old.iceGen || 0) !== (this.iceGen || 0),
+      pcAvailable: !!resolvePeerConnection(),
+      creates: !self ? 'unknown' : self > to ? 'me' : 'other',
+    })
+    if (r.fresh) this.closePeer(to)
+    const peer = this._ensurePeer(to)
+    if (r.start !== 'none') this._startNegotiation(peer, r.start).catch(() => {})
+    return { r, peer }
   }
 
   /**
@@ -339,10 +349,9 @@ export class WebRTCManager {
    */
   connect (to) {
     if (this.closed) return Promise.reject(new Error('WebRTC closed'))
-    const peer = this._peerFor(to)
-    if (usable(peer)) return Promise.resolve()
-    if (!peer.negotiating && !peer.failed) this._startNegotiation(peer).catch(() => {})
-    else if (peer.failed) return Promise.reject(new Error('WebRTC failed'))
+    const { r, peer } = this._negotiate(to, 'connect')
+    if (r.now === 'direct') return Promise.resolve()
+    if (r.now === 'fail') return Promise.reject(new Error('WebRTC failed'))
     return new Promise(/** @param {() => void} resolve @param {(e: Error) => void} reject */ (resolve, reject) => {
       peer.openWaiters.push({ resolve, reject })
     })
@@ -534,19 +543,21 @@ export class WebRTCManager {
     return pc
   }
 
-  /** @param {PeerState} peer */
-  async _startNegotiation (peer) {
+  /**
+   * Empieza a negociar como dijo `transport.negotiate`: `offer` crea el canal (la oferta sale sola,
+   * `onnegotiationneeded`) y `ask` le pide a la otra punta que lo cree.
+   * @param {PeerState} peer @param {'offer' | 'ask'} how
+   */
+  async _startNegotiation (peer, how) {
     if (peer.negotiating) return
     peer.negotiating = true
     try {
       const pc = peer.pc || this._createPC(peer)
-      // Caller side creates the data channel; the other end gets it via
-      // `ondatachannel`. The token comparison decides who initiates.
-      const self = this.getSelfToken()
-      if (self && self > peer.remote && !peer.dc) {
+      // Crea el canal UNO solo (el de token mayor); el otro lo recibe por `ondatachannel`.
+      if (how === 'offer' && !peer.dc) {
         const dc = pc.createDataChannel('cc', { ordered: true })
         this._attachDC(peer, dc)
-      } else if (self && self < peer.remote && !peer.dc) {
+      } else if (how === 'ask' && !peer.dc) {
         // EL QUE NO CREA EL CANAL TIENE QUE PEDIRLO. Sin un canal nuevo no hay nada que
         // negociar (`onnegotiationneeded` no salta), así que si el que quiere ir directo
         // era el del token menor, el otro nunca se enteraba y el canal no se abría jamás:
@@ -567,7 +578,7 @@ export class WebRTCManager {
    * este token, no tiene WebRTC, o sin TURN no hay camino entre las dos redes— el par se quedaba
    * «negociando WebRTC» para siempre (dueño, 2026-12-06: «¿qué tanto negocia?»). Pasado el plazo
    * se marca fallido, se suelta la conexión y se dice (`webrtc_timeout`); los mensajes siguen por
-   * el proxio, y se vuelve a probar más tarde (`_peerFor`).
+   * el proxio, y se vuelve a probar más tarde (`_negotiate`).
    * @param {PeerState} peer
    */
   _armNegotiationTimer (peer) {
@@ -647,7 +658,7 @@ export class WebRTCManager {
       const self = this.getSelfToken()
       if (self && self > peer.remote && !peer.dc) {
         peer.negotiating = false
-        await this._startNegotiation(peer)
+        await this._startNegotiation(peer, 'offer')
       }
       return
     }
