@@ -318,3 +318,12 @@ test('un aparato de la cuenta que aparece cerca recibe un ask en el acto, y una 
   await settle()
   assert.equal(asks(), 1, 'a quien no es de la cuenta no se le pregunta')
 })
+
+test('lo del CDN que llega EMPAQUETADO por el canal directo (así lo mandan las apps nativas) también se atiende', async () => {
+  const { a, b } = await twoApps()
+  b._tokenPubkeys.set('A', 'PK-A')
+  b._deliverDirect('A', pack({ t: CDN_TAG, op: 'offer', h: [] }), { via: 'webrtc' })
+  await settle()
+  assert.equal(b.delivered.length, 0)
+  assert.ok(a.wire.some((w) => typeof w === 'string' && w.includes('"op":"reply"')))
+})

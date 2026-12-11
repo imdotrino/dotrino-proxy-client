@@ -10,7 +10,7 @@ import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig, 
 import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
 import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
-import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
+import { pack, unpack, hasBinary, isPacked, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
 import { CDN_TAG, CDN_MAX_HASHES, CDN_RELAY_MAX_BYTES, wireHash, cdnHashes, recipientKey, wrapKeyOf, sealedFor } from './cdn.js'
 
@@ -2272,6 +2272,15 @@ export class WebSocketProxyClient {
     if (parsed && !(parsed instanceof Uint8Array) && typeof parsed === 'object' && parsed.t === CDN_TAG) {
       this._onCdn(from, fromPk, parsed)
       return
+    }
+    // Las apps nativas mandan por el canal directo solo bytes: lo del CDN llega empaquetado.
+    if (parsed instanceof Uint8Array && isPacked(parsed)) {
+      let env = null
+      try { env = unpack(parsed) } catch (_) { env = null }
+      if (env && !isBinSealed(env) && env.t === CDN_TAG) {
+        this._onCdn(from, fromPk, env)
+        return
+      }
     }
     const raw = meta?.raw ?? (parsed instanceof Uint8Array ? parsed : null)
     if (this._accountMembers && raw != null) {
