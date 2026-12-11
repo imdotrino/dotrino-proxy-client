@@ -3064,6 +3064,12 @@ export class WebSocketProxyClient {
         })
         this._rejectPending(data)
         break
+      case 'warning':
+        // EL PROXIO AVISA DE ALGO MAL EN LO QUE MANDÓ ESTA PIEZA, sin cortarlo (p. ej. `app-required`:
+        // un mensaje por pubkey que no dice a qué app va). Se dice en la consola para que se arregle.
+        console.warn(`[proxy-client] proxy warning ${data.code || ''}: ${data.message || ''}`)
+        this._emit('warning', { code: data.code || null, message: data.message || '', to: data.to || null, type: data.msgType || null })
+        break
       case 'abuse_notice':
         this._emit('abuse_notice', {
           from: data.from,
