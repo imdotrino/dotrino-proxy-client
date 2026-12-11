@@ -20,7 +20,7 @@ import { canonicalStringify } from '../src/canonical.js'
 import { openLocalNode } from '../src/local/node.js'
 import { LocalManager, localId } from '../src/local/manager.js'
 import { verifyData, samePubkey } from '../src/signature.js'
-import { bestChannel } from '../src/route.decision.js'
+import { bestChannel, decideRoute } from '../src/route.decision.js'
 
 /** Una identidad de prueba: su JWK público y su `sign`. */
 async function identity () {
@@ -130,6 +130,15 @@ test('un socket muerto se reemplaza y uno vivo no se pisa', { skip: process.plat
 test('la escalera prefiere el socket local a cualquier otro canal abierto', () => {
   assert.equal(bestChannel({ socket: true, rtcChannel: 'direct', ble: true }), 'socket')
   assert.equal(bestChannel({ socket: false, rtcChannel: 'direct', ble: true }), 'rtc-direct')
+})
+
+test('con un canal abierto, lo grande por llave sale por él aunque el proxio esté caído', () => {
+  const s = { channel: 'socket', size: 'bigger', addressing: 'pubkey', proxyConnected: false, peerOnline: true, directArrives: false, mailbox: false, localAvailable: true, rtcAvailable: true, bleAvailable: false, turnConfigured: false }
+  const r = decideRoute(/** @type {any} */ (s))
+  assert.equal(r.error, 'none')
+  assert.equal(r.route, 'socket')
+  // Sin canal abierto sí hace falta el proxio para saber dónde está.
+  assert.equal(decideRoute(/** @type {any} */ ({ ...s, channel: 'none' })).error, 'NOT_CONNECTED')
 })
 
 test('la llave de cifrado de quien está en esta máquina sale de su saludo, sin proxio', { skip: process.platform === 'win32' }, async () => {

@@ -86,8 +86,9 @@ export function decideRoute (s) {
   const channel = s.channel
   const open = channel !== 'none'
   const tooBigForProxy = s.size === 'bigger'
-  // Lo grande por llave pregunta primero por el proxio dónde está el destinatario (locate).
-  if (s.addressing === 'pubkey' && tooBigForProxy && !s.proxyConnected) return fail('NOT_CONNECTED')
+  // Lo grande por llave SIN canal abierto pregunta primero por el proxio dónde está el destinatario
+  // (locate). Con un canal abierto ya se sabe por dónde va: el proxio no hace falta.
+  if (s.addressing === 'pubkey' && tooBigForProxy && !open && !s.proxyConnected) return fail('NOT_CONNECTED')
 
   /** @type {RouteOutcome} */
   let out
