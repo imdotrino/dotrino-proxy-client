@@ -73,9 +73,9 @@ alguien que no es de la cuenta: `cdn-not-my-device`.
 | Pieza | Guarda | Pide |
 |---|---|---|
 | `@dotrino/proxy-client` ≥ 0.66.0 | con `cdnStore` (`fileCdnStore` de `@dotrino/proxy-client/cdn-file` en Node; `memoryCdnStore` en memoria) | con `accountMembers`, solo |
-| `@dotrino/remote-agent` (terminal) | sí, en disco | sí |
-| `dotrino-native` (Android, iOS) | no | **pendiente** |
-| messenger PWA | no | **pendiente**: le falta pasar `accountMembers` |
+| `@dotrino/remote-agent` ≥ 0.55.0 (terminal) | sí, en disco | sí |
+| `dotrino-native` ≥ 0.69.0 (Android, iOS) | no | sí, con `SealedSession.accountMembers` |
+| messenger ≥ 0.16.0 (PWA, Android 39, iOS 26) | no | sí |
 | bóveda (`dotrino-vault`) | **pendiente** | — |
 
 ## Lo que no hace (todavía)
