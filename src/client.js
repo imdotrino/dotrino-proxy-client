@@ -12,6 +12,7 @@ import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
+import { CDN_TAG, CDN_MAX_HASHES, wireHash, cdnHashes, recipientKey } from './cdn.js'
 
 /**
  * EL SALUDO: «este token es de esta identidad».
@@ -100,6 +101,15 @@ function checkApp (app) {
   }
   return app
 }
+
+/** Un aparato de la cuenta que me mandó algo: se le pregunta qué guarda pasado este rato (cdn.js). */
+const CDN_CONFIRM_MS = 30_000
+/** Las huellas de lo recibido que se recuerdan. */
+const CDN_SEEN_MAX = 5000
+/** Cada cuánto, como mucho, se limpia el almacén del CDN. */
+const CDN_PRUNE_MS = 60 * 60 * 1000
+/** La app del cable de un `ask` cuando este cliente no dijo la suya. */
+const CDN_APP = 'cdn'
 
 export class WebSocketProxyClient {
   /** @param {WebSocketProxyClientOptions} [options] */
@@ -419,6 +429,18 @@ export class WebSocketProxyClient {
     // miembros no se enciende: hablar con alguien de fuera del acta va por el proxio.
     /** @type {(() => Array<{ pub: string, encPub: string }> | Promise<Array<{ pub: string, encPub: string }>>) | null} */
     this._accountMembers = typeof options.accountMembers === 'function' ? options.accountMembers : null
+    // EL CDN DE LA CUENTA (cdn.js, docs/cdn-de-la-cuenta.md). `cdnStore`: este aparato GUARDA lo que
+    // manda sellado por pubkey (todo aparato Node). Con `accountMembers`, este aparato PIDE a los
+    // demás de su cuenta lo que tengan para él.
+    /** @type {import('./cdn.js').CdnStore | null} */
+    this._cdnStore = options.cdnStore || null
+    /** Las huellas de lo que llegó en esta sesión: lo que ya se tiene, para contestar a un `offer`. */
+    this._cdnSeen = new Set()
+    /** @type {Promise<void>} las huellas se calculan en orden; un `offer` espera a las que van antes. */
+    this._cdnSeenQ = Promise.resolve()
+    /** @type {Map<string, ReturnType<typeof setTimeout>>} un `ask` aplazado por aparato de la cuenta */
+    this._cdnAskTimers = new Map()
+    this._cdnPrunedAt = 0
     /** @type {import('./lan/signals.js').LanSignals | null} */
     this._lanSig = null
     /** @type {Promise<void> | null} */
@@ -845,6 +867,7 @@ export class WebSocketProxyClient {
       if (this.myPublickey && this.token) this._startLanSignals().catch(() => {})
     }
     if (options.myEncPub) this.myEncPub = options.myEncPub
+    if (options.cdnStore) this._cdnStore = options.cdnStore
     if (typeof options.encPubResolver === 'function') this.encPubResolver = options.encPubResolver
 
     // Se puede ENCENDER, no apagar. Bajar la exigencia en caliente dejaría que
@@ -1228,7 +1251,7 @@ export class WebSocketProxyClient {
     // sabe de quién es (se emparejaron), y un sobre vale para todos los destinatarios.
     if (peerEncPub) {
       const sealPiece = await this._sealerFor(m.bin, peerEncPub, list.length === 1 ? list[0] : undefined, pilar)
-      for (const piece of pieces) this._sendByPubkeyRaw(list, await sealPiece(piece), opts)
+      for (const piece of pieces) this._sendByPubkeyRaw(list, await sealPiece(piece), { ...opts, keep: true })
       return
     }
     // Sin ella, se averigua. UNA ENVOLTURA POR DESTINATARIO: cada uno tiene su llave, así
@@ -1240,7 +1263,7 @@ export class WebSocketProxyClient {
     const keys = await Promise.all(list.map(async (pk) => [pk, await this.encPubOf(pk)]))
     for (const [pk, encPub] of keys) {
       const sealPiece = await this._sealerFor(m.bin, encPub, pk, pilar)
-      for (const piece of pieces) this._sendByPubkeyRaw([pk], await sealPiece(piece), opts)
+      for (const piece of pieces) this._sendByPubkeyRaw([pk], await sealPiece(piece), { ...opts, keep: true })
     }
   }
 
@@ -1591,7 +1614,7 @@ export class WebSocketProxyClient {
       return
     }
     // A LA MISMA APP: por pubkey, sin app el proxio no timbra a ninguna (proxio ≥ 1.14.0).
-    try { this._sendByPubkeyRaw([w.peerPubkey], w.envelope, w.app ? { app: w.app } : {}) } catch (e) { this._emit('error', { type: 'client', error: /** @type {{ message?: string }} */ (e).message, code: codeOf(e) }) }
+    try { this._sendByPubkeyRaw([w.peerPubkey], w.envelope, { ...(w.app ? { app: w.app } : {}), keep: true }) } catch (e) { this._emit('error', { type: 'client', error: /** @type {{ message?: string }} */ (e).message, code: codeOf(e) }) }
   }
 
   // ---------- el saludo: de quién es este token ----------
@@ -2141,7 +2164,8 @@ export class WebSocketProxyClient {
   /**
    * @param {string | string[]} toPubkeys
    * @param {any} payload
-   * @param {{ ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
+   * @param {{ ephemeral?: boolean, quiet?: boolean, app?: string, keep?: boolean }} [opts]
+   *   `keep`: es un sobre sellado y, si este aparato es CDN (`cdnStore`), se guarda (cdn.js).
    */
   _sendByPubkeyRaw (toPubkeys, payload, opts = {}) {
     const list = Array.isArray(toPubkeys) ? toPubkeys : [toPubkeys]
@@ -2156,6 +2180,143 @@ export class WebSocketProxyClient {
     const app = checkApp(opts.app)
     if (app) msg.app = app
     this._sendRaw(msg)
+    if (opts.keep && !opts.ephemeral && this._cdnStore) this._cdnKeep(list, /** @type {string | Uint8Array} */ (msg.message), app || null)
+  }
+
+  // ---------- el CDN de la cuenta (cdn.js, docs/cdn-de-la-cuenta.md) ----------
+
+  /**
+   * Guarda lo que acaba de salir sellado por pubkey, una vez por destinatario. Por detrás: el
+   * mensaje ya salió y guardarlo no lo puede retrasar. Si falla, se dice.
+   * @param {string[]} list @param {string | Uint8Array} wire @param {string | null} app
+   */
+  _cdnKeep (list, wire, app) {
+    const store = this._cdnStore
+    if (!store) return
+    const ts = Date.now()
+    wireHash(wire)
+      .then((h) => Promise.all(list.map((to) => store.put({ h, to: recipientKey(to), app, ts, wire }))))
+      .catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-keep-failed', error: e }))
+    // Lo caducado (7 días) y lo que pasa del tope se borra al guardar, una vez por hora como mucho.
+    if (ts - this._cdnPrunedAt >= CDN_PRUNE_MS) {
+      this._cdnPrunedAt = ts
+      store.prune(ts).catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-prune-failed', error: e }))
+    }
+  }
+
+  /** Las llaves de los demás aparatos de mi cuenta. @returns {Promise<string[]>} */
+  async _cdnMembers () {
+    if (!this._accountMembers) return []
+    const members = await this._accountMembers()
+    if (!Array.isArray(members)) throw errorWithCode('accountMembers did not return a list', 'cdn-bad-members')
+    return members.map((m) => m?.pub).filter((p) => typeof p === 'string' && !!p && !samePubkey(p, this.myPublickey))
+  }
+
+  /**
+   * Apunta que esto ya llegó (su huella), para contestar a un `offer`. Y si vino de otro aparato
+   * de la cuenta, le pregunta al rato qué tiene: es lo que le confirma lo que ya tengo, y lo que
+   * trae lo que se haya perdido por el camino.
+   * @param {unknown} message @param {unknown} fromPk
+   */
+  _cdnNoteSeen (message, fromPk) {
+    if (typeof message !== 'string' && !(message instanceof Uint8Array)) return
+    this._cdnSeenQ = this._cdnSeenQ.then(async () => {
+      this._cdnSeen.add(await wireHash(message))
+      if (this._cdnSeen.size > CDN_SEEN_MAX) this._cdnSeen.delete(/** @type {string} */ (this._cdnSeen.values().next().value))
+    }).catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-hash-failed', error: e }))
+    if (typeof fromPk === 'string' && fromPk) this._cdnAskSoon(fromPk)
+  }
+
+  /** @param {string} pk */
+  _cdnAskSoon (pk) {
+    const k = recipientKey(pk)
+    if (this._cdnAskTimers.has(k)) return
+    const timer = setTimeout(() => {
+      this._cdnAskTimers.delete(k)
+      this._cdnMembers()
+        .then((mine) => { if (mine.some((m) => samePubkey(m, pk))) return this.cdnAsk([pk]) })
+        .catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-ask-failed', error: e }))
+    }, CDN_CONFIRM_MS)
+    if (typeof timer === 'object') timer.unref?.()
+    this._cdnAskTimers.set(k, timer)
+  }
+
+  /**
+   * PEDIR a los aparatos de mi cuenta lo que guarden para mí (cdn.js). Se llama solo al
+   * identificarse; una app puede llamarlo cuando quiera (p. ej. al volver al primer plano).
+   * @param {string[]} [pubs] a quiénes; por defecto, a todos los aparatos de la cuenta
+   * @returns {Promise<void>}
+   */
+  async cdnAsk (pubs) {
+    if (!this.myPublickey) throw errorWithCode('cdnAsk: identify first', 'not-identified')
+    const list = pubs || await this._cdnMembers()
+    for (const pub of list) {
+      // Del transporte y efímero: si ese aparato no está, no hay nada que esperar en la cola.
+      // La app del cable es la mía; sin app, `cdn`: lo reciben las conexiones sin app (los
+      // agentes Node, que son los que guardan) y no timbra a ninguna.
+      this._sendByPubkeyRaw([pub], { t: CDN_TAG, op: 'ask', app: this.app || null }, { ephemeral: true, app: this.app || CDN_APP })
+    }
+  }
+
+  /**
+   * Lo que llega del CDN. `fromPk` lo pone el proxio (esa conexión se identificó firmando): es
+   * lo único que dice a quién se le puede dar qué.
+   * @param {string | null} from @param {unknown} fromPk @param {any} m
+   */
+  async _onCdn (from, fromPk, m) {
+    const fail = (/** @type {string} */ code) => this._emit('error', { type: 'cdn', code, from })
+    if (typeof fromPk !== 'string' || !fromPk) return fail('cdn-no-sender')
+    // Al token si lo hay. Entre dos proxios federados llega sin token (`from: null`): entonces por
+    // la llave, efímero (si ya no está, no hay nada que esperar) y a la app que toca.
+    /** @param {string | Uint8Array} wire @param {string | null} app */
+    const sendBack = (wire, app) => {
+      if (typeof from === 'string' && from) this._sendRaw({ to: [from], message: wire })
+      else this._sendByPubkeyRaw([fromPk], wire, { ephemeral: true, app: app || CDN_APP })
+    }
+    /** @param {any} msg @param {string | null} app */
+    const reply = (msg, app) => sendBack(JSON.stringify({ t: CDN_TAG, ...msg }), app)
+    try {
+      if (m.op === 'ask') {
+        // Quien no guarda no tiene nada que ofrecer: no es un error, es un aparato que no es CDN.
+        if (!this._cdnStore) return
+        const app = m.app == null ? null : checkApp(m.app)
+        const items = await this._cdnStore.list(recipientKey(fromPk), app)
+        for (let i = 0; i < items.length; i += CDN_MAX_HASHES) {
+          reply({ op: 'offer', h: items.slice(i, i + CDN_MAX_HASHES).map((x) => x.h) }, app)
+        }
+        return
+      }
+      if (m.op === 'offer') {
+        // Solo de un aparato de MI cuenta: lo que se pide luego se pide a quien se le preguntó.
+        const mine = await this._cdnMembers()
+        if (!mine.some((p) => samePubkey(p, fromPk))) return fail('cdn-not-my-device')
+        const hashes = cdnHashes(m.h)
+        if (!hashes) return fail('cdn-bad-offer')
+        await this._cdnSeenQ
+        const want = hashes.filter((h) => !this._cdnSeen.has(h))
+        const have = hashes.filter((h) => this._cdnSeen.has(h))
+        reply({ op: 'reply', want, have }, this.app)
+        return
+      }
+      if (m.op === 'reply') {
+        if (!this._cdnStore) return fail('cdn-not-keeping')
+        const want = cdnHashes(m.want)
+        const have = cdnHashes(m.have)
+        if (!want || !have) return fail('cdn-bad-reply')
+        const to = recipientKey(fromPk)
+        // Lo que ya tiene se olvida. Lo que le falta se le manda TAL CUAL y se sigue guardando
+        // hasta que diga que lo tiene: si este envío se pierde, el próximo `ask` lo vuelve a traer.
+        if (have.length) await this._cdnStore.drop(to, have)
+        for (const h of want) {
+          const it = await this._cdnStore.get(to, h)
+          if (it) sendBack(it.wire, it.app)
+        }
+        return
+      }
+      fail('cdn-unknown-op')
+    } catch (e) {
+      this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-failed', error: e, from })
+    }
   }
 
   /** `{ app }` para lo firmado (suscribirse al timbre), o nada si esta conexión no dijo cuál. */
@@ -2310,6 +2471,9 @@ export class WebSocketProxyClient {
     if (this._local && typeof sign === 'function' && data.publickey) this.startLocal({ publickey: data.publickey, sign }).catch(() => {})
     if (this._rtc && data.publickey) done.then(() => this._profileIce()).catch(() => {})
     if (this._accountMembers && data.publickey) done.then(() => this._startLanSignals()).catch(() => {})
+    // Al identificarse se vacía la cola del proxio; DESPUÉS se pregunta a los demás aparatos de la
+    // cuenta qué tienen para mí (cdn.js). Así lo de la cola ya cuenta como «lo tengo».
+    if (this._accountMembers && data.publickey) done.then(() => this.cdnAsk()).catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-ask-failed', error: e }))
     // ANUNCIAR LA LLAVE DE CIFRADO, y por detrás. Identificarse es lo que da dirección a
     // esta identidad; anunciar su llave es lo que hace que alguien pueda sellarle sin
     // haberla emparejado antes. Va después y sin bloquear, como TURN: esperar a esto
@@ -3001,6 +3165,12 @@ export class WebSocketProxyClient {
           this._onHello(from, parsed)
           break
         }
+        // El CDN de la cuenta (cdn.js): también del transporte.
+        if (parsed && parsed.t === CDN_TAG) {
+          this._onCdn(from, from_publickey, parsed)
+          break
+        }
+        if (this._accountMembers) this._cdnNoteSeen(message, from_publickey)
         this._deliver(from, parsed ?? message, {
           raw: message, timestamp, via: 'proxy',
           fromPubkey: from_publickey || null,

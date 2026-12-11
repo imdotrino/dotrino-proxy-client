@@ -73,6 +73,13 @@ export interface WebSocketProxyClientOptions {
    * llave por pareja (docs/senales-locales.md). Con cualquier otro, por el proxio.
    */
   accountMembers?: () => Array<{ pub: string, encPub: string }> | Promise<Array<{ pub: string, encPub: string }>>
+  /**
+   * EL CDN DE LA CUENTA (docs/cdn-de-la-cuenta.md). Con un almacén, este aparato GUARDA 7 días lo
+   * que manda sellado por pubkey y se lo vuelve a dar al destinatario que no lo tenga. Todo aparato
+   * Node lo pone (`fileCdnStore` de `@dotrino/proxy-client/cdn-file`). Con `accountMembers`, este
+   * aparato además PIDE a los demás de su cuenta lo que guarden para él, al identificarse.
+   */
+  cdnStore?: CdnStore
   /** Application-level ping to detect half-open sockets. Default true. */
   enableHeartbeat?: boolean
   /** Ms between pings. Default 20000. */
@@ -424,6 +431,8 @@ export class WebSocketProxyClient {
   readonly caps?: string[] | null
   /** The proxy's wire protocol number. Null on proxies from before it was announced; undefined before connecting. */
   readonly protocol?: number | null
+  /** Pide a los aparatos de la cuenta (o a `pubs`) lo que guarden para mí (docs/cdn-de-la-cuenta.md). */
+  cdnAsk (pubs?: string[]): Promise<void>
   identify (envelope: { data: any; signature: string; cert?: any; acta?: any; sign?: (data: any) => Promise<any> }): Promise<{ publickey: string; queued_delivered: number }>
   /** PARA QUIÉN firmamos cuando le hablamos a este proxio: la URL a la que estamos conectados. */
   readonly audience: string
@@ -603,3 +612,22 @@ export interface LocalAdapter {
   exists(id: string): boolean
   connect(id: string): Promise<LocalConn>
 }
+
+// ── El CDN de la cuenta (src/cdn.js, docs/cdn-de-la-cuenta.md) ──
+
+export interface CdnItem { h: string; to: string; app: string | null; ts: number; wire: string | Uint8Array }
+export interface CdnStore {
+  put(item: CdnItem): Promise<void>
+  /** `app` null: de todas las apps. */
+  list(to: string, app: string | null, now?: number): Promise<Array<{ h: string; ts: number }>>
+  get(to: string, h: string): Promise<CdnItem | null>
+  drop(to: string, hashes: string[]): Promise<void>
+  prune(now?: number): Promise<void>
+}
+export const CDN_TAG: '__dotrino_cdn__'
+export const CDN_KEEP_MS: number
+export const CDN_MAX_HASHES: number
+export const CDN_MAX_BYTES: number
+export function memoryCdnStore(opts?: { keepMs?: number; maxBytes?: number }): CdnStore
+export function wireHash(wire: string | Uint8Array): Promise<string>
+export function recipientKey(pubkey: string): string

@@ -642,6 +642,26 @@ En los handlers `'message'`, el tercer argumento incluye:
 - `meta.queued`: `true` si venía de la cola offline.
 - `meta.queuedAt`: timestamp ISO de cuando se encoló.
 
+## El CDN de la cuenta: lo que no llegó se pide (0.66.0+)
+
+Un aparato que está siempre encendido (la terminal, la bóveda) guarda 7 días lo que manda sellado
+por pubkey. El aparato que lo recibe le pregunta, al conectarse, qué tiene para él, y baja lo que le
+falta: el mismo sobre, tal cual. Así perder la copia de la cola del proxio (aparato apagado más de
+24 h, token muerto, reinicio del que manda) ya no es perder el mensaje.
+
+```js
+import { fileCdnStore } from '@dotrino/proxy-client/cdn-file'   // Node
+
+const client = getWebSocketProxyClient({
+  url, cdnStore: fileCdnStore(path.join(dir, 'cdn')),   // este aparato GUARDA (todo aparato Node)
+  accountMembers: () => acta.members                    // y PIDE a los de su cuenta, al identificarse
+})
+await client.cdnAsk()   // pedir cuando la app quiera (p. ej. al volver al primer plano)
+```
+
+Contrato (JS, Kotlin y Swift), estado y lo que todavía no hace:
+[`docs/cdn-de-la-cuenta.md`](docs/cdn-de-la-cuenta.md).
+
 ## Web Push — "timbre" para mensajes offline (0.5.0+)
 
 Cuando un mensaje cae a la cola offline, el proxy puede mandar un **Web Push** (sin contenido de usuario) que despierta al Service Worker del destinatario para que reconecte y baje su cola cifrada. Usa **Web Push estándar + VAPID** — **no** el SDK de Firebase, ni JS de terceros, ni cookies. El push solo dice "despertá"; el contenido nunca pasa por el push service (en Android, FCM solo ve el metadato del timbre).
