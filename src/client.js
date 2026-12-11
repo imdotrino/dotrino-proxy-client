@@ -22,10 +22,8 @@ import { errorWithCode } from './errors.js'
  */
 const HELLO_TAG = '__cc_hello__'
 /**
- * Lo que este cliente entiende, y lo dice en el saludo (0.36.0). Hoy una cosa: `binary`, las
- * tramas con bytes (binpack.js). Quien saluda sin decirlo es anterior y no las entiende, así
- * que no se le mandan: se lanza `peer-no-binary` y la app lo enseña. La idea del dueño es que
- * todo pase a binario con el tiempo, y esta lista es por donde se sabrá quién ya puede.
+ * Lo que este cliente entiende, y lo dice en el saludo. Toda la red habla ya binario (tramas con
+ * bytes, binpack.js): `binary` se sigue anunciando, pero nadie lo comprueba antes de mandar.
  */
 // Lo que este cliente entiende, y lo dice al saludar (`helloTo`):
 //  - `binary`: tramas con bytes (0.36.0).
@@ -1223,7 +1221,6 @@ export class WebSocketProxyClient {
     if (viaDirect.length) return this.sendSealed(list.filter((pk) => !viaDirect.some(([d]) => d === pk)), payload, { peerEncPub, pilar, ...opts })
     // Por pubkey todo va por el proxio: si no admite bytes, se dice antes de mandar nada. Y
     // si alguno de los destinatarios dijo que no los entiende, tampoco.
-    if (m.bin) { this._needBinaryProxy(); this._needPeerBinary(list) }
     const partSize = m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS
     const pieces = m.len <= partSize ? [m.bin ? m.whole : payload]
       : m.bin ? splitBinParts(m.whole, partSize) : splitParts(m.whole, partSize)
@@ -1286,8 +1283,6 @@ export class WebSocketProxyClient {
     const queueMax = m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS
     // Por token decide lo que dijo ESA conexión: lo recordado de la identidad puede ser de una
     // versión que ya se actualizó.
-    if (m.bin) this._needPeerBinary(tokens)
-    if (m.bin && !direct) this._needBinaryProxy()
     const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
     if (m.len <= size) {
       const envelope = await sealPiece(m.bin ? m.whole : payload)
@@ -1357,15 +1352,13 @@ export class WebSocketProxyClient {
     const socket = !!d && d === this._local
     const ble = !!d && d === this._ble
     const turn = !!d && !ble && !socket && this._rtc?.peers?.get(/** @type {string} */ (token))?.route === 'turn'
-    const who = token || pubkey
     return {
-      addressing, size: sizeClass(m), payload: m.bin ? 'bytes' : 'text',
+      addressing, size: sizeClass(m),
       proxyConnected: this._proxyOpen(),
       localAvailable: !!this._local?.available, rtcAvailable: !!this._rtc, bleAvailable: !!this._ble?.available,
       turnConfigured: !!this._transport?.ice, mailbox: typeof this._transport?.mailbox === 'function',
       channel: bestChannel({ socket, rtcChannel: d && !ble && !socket ? (turn ? 'turn' : 'direct') : 'none', ble }),
-      peerOnline: !!token, peerBinary: !who || this.speaks(who, 'binary') !== false,
-      proxyBinary: Array.isArray(this.caps) && this.caps.includes('binary'),
+      peerOnline: !!token,
       directArrives: false,
     }
   }
@@ -1378,8 +1371,6 @@ export class WebSocketProxyClient {
     switch (r.error) {
       case 'needs-direct-or-config': return needsDirectOrConfig(m.len, m.bin)
       case 'NOT_CONNECTED': return errorWithCode('WebSocket not connected', 'NOT_CONNECTED')
-      case 'peer-no-binary': return errorWithCode('the other side does not take binary messages (it needs @dotrino/proxy-client >= 0.36.0)', 'peer-no-binary')
-      case 'no-binary-support': return errorWithCode('this proxy does not take binary frames (it needs websocket-proxy >= 1.6.0)', 'no-binary-support')
       default: return errorWithCode(`transport.route: unknown error ${r.error}`, 'route-unknown')
     }
   }
@@ -1458,7 +1449,6 @@ export class WebSocketProxyClient {
     if (!relayFallback) {
       throw errorWithCode('the direct channel closed in the middle of a message too big for the proxy', 'direct-lost')
     }
-    if (envelope instanceof Uint8Array) this._needBinaryProxy()
     this._sendToTokenOrQueue(token, envelope, peerPubkey, { queueFallback, skipDirect: true })
     await new Promise((r) => setTimeout(r, 20))
   }
@@ -1723,18 +1713,6 @@ export class WebSocketProxyClient {
     return set ? set.has(feature) : null
   }
 
-  /**
-   * Antes de mandar bytes: si alguno dijo que no los entiende, no sale nada y se dice.
-   * @param {string[]} targets
-   */
-  _needPeerBinary (targets) {
-    for (const t of targets) {
-      if (t && this.speaks(t, 'binary') === false) {
-        throw errorWithCode('the other side does not take binary messages (it needs @dotrino/proxy-client >= 0.36.0)', 'peer-no-binary')
-      }
-    }
-  }
-
   /** @param {string} from @param {Frame} msg */
   _onHello (from, msg) {
     if (typeof msg.publickey !== 'string' || !msg.publickey) return
@@ -1839,13 +1817,6 @@ export class WebSocketProxyClient {
     if (typeof payload === 'string' || payload instanceof Uint8Array) return payload
     if (hasBinary(payload)) return pack(payload)
     return JSON.stringify(payload)
-  }
-
-  /** Un mensaje con bytes por el proxio necesita uno que admita tramas binarias (websocket-proxy ≥ 1.6.0). */
-  _needBinaryProxy () {
-    if (!Array.isArray(this.caps) || !this.caps.includes('binary')) {
-      throw errorWithCode('this proxy does not take binary frames (it needs websocket-proxy >= 1.6.0)', 'no-binary-support')
-    }
   }
 
   /**
@@ -3119,7 +3090,6 @@ export class WebSocketProxyClient {
       throw errorWithCode('WebSocket not connected', 'NOT_CONNECTED')
     }
     if (frame.message instanceof Uint8Array) {
-      this._needBinaryProxy()
       const { message, ...header } = frame
       const bytes = encodeFrame(header, message)
       ws.send(bytes)

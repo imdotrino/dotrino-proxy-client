@@ -412,8 +412,8 @@ export class WebSocketProxyClient {
   whoIs (token: string, timeoutMs?: number): Promise<string | null>
   /**
    * Whether the other side said in its greeting that it understands `feature` (0.36.0;
-   * today only `binary`). Null means it has not greeted yet. Takes a token or a pubkey.
-   * Sending bytes to one that said no throws `peer-no-binary`.
+   * `binary` and `parts`). Null means it has not greeted yet. Takes a token or a pubkey.
+   * It does not stop any send: the whole network speaks binary.
    */
   speaks (who: string, feature?: string): boolean | null
   /** Forget a token (it left), or all of them. */

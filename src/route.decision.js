@@ -16,7 +16,6 @@ import { DIRECT_PART_CHARS, DIRECT_PART_BYTES, PROXY_PART_CHARS, PROXY_PART_BYTE
  * @typedef {object} RouteSituation
  * @property {'token' | 'pubkey'} addressing  por token (sendSealedTo) o por llave (sendSealed)
  * @property {SizeClass} size
- * @property {'text' | 'bytes'} payload
  * @property {boolean} localAvailable   socket local encendido en este cliente (`local: true`, Node)
  * @property {boolean} proxyConnected   conectado al proxio
  * @property {boolean} rtcAvailable     WebRTC encendido en este cliente
@@ -25,8 +24,6 @@ import { DIRECT_PART_CHARS, DIRECT_PART_BYTES, PROXY_PART_CHARS, PROXY_PART_BYTE
  * @property {boolean} mailbox          el perfil tiene buzón
  * @property {Channel} channel        el mejor canal directo abierto con la otra punta (lo elige transport.channel)
  * @property {boolean} peerOnline       la otra punta está conectada (por token siempre)
- * @property {boolean} peerBinary       la otra punta entiende mensajes con bytes
- * @property {boolean} proxyBinary      el proxio admite tramas binarias
  * @property {boolean} directArrives    si se espera, se abre un canal directo a tiempo (10 s)
  */
 /**
@@ -36,7 +33,7 @@ import { DIRECT_PART_CHARS, DIRECT_PART_BYTES, PROXY_PART_CHARS, PROXY_PART_BYTE
  * @property {boolean} waitsDirect  espera a que se abra un canal directo antes de mandar
  * @property {boolean} upgrade      sale ya y abre un canal directo para la próxima, sin esperar
  * @property {'proxy' | 'error' | 'n/a'} ifChannelDrops  si el canal directo se cae a mitad
- * @property {'none' | 'needs-direct-or-config' | 'NOT_CONNECTED' | 'peer-no-binary' | 'no-binary-support'} error
+ * @property {'none' | 'needs-direct-or-config' | 'NOT_CONNECTED'} error
  */
 
 /**
@@ -86,7 +83,6 @@ export function decideRoute (s) {
   const base = { route: 'none', parts: false, waitsDirect: false, upgrade: false, ifChannelDrops: 'n/a', error: 'none' }
   /** @param {RouteOutcome['error']} error @param {Partial<RouteOutcome>} [more] */
   const fail = (error, more = {}) => ({ ...base, ...more, route: /** @type {const} */ ('none'), parts: false, upgrade: false, ifChannelDrops: /** @type {const} */ ('n/a'), error })
-  const bytes = s.payload === 'bytes'
   const channel = s.channel
   const open = channel !== 'none'
   const tooBigForProxy = s.size === 'bigger'
@@ -110,11 +106,8 @@ export function decideRoute (s) {
     else if (s.mailbox) out = { ...base, route: 'mailbox', waitsDirect: waits }
     else return fail('needs-direct-or-config', { waitsDirect: waits })
   }
-  // Con bytes, la otra punta tiene que entenderlos (por llave al buzón no se le pregunta).
-  if (bytes && !s.peerBinary && !(s.addressing === 'pubkey' && out.route === 'mailbox')) return fail('peer-no-binary')
   // Lo que va por el proxio (también el aviso del buzón) necesita estar conectado.
   if ((out.route === 'proxy' || out.route === 'mailbox') && !s.proxyConnected) return fail('NOT_CONNECTED', { waitsDirect: out.waitsDirect })
-  if (out.route === 'proxy' && bytes && !s.proxyBinary) return fail('no-binary-support')
   return out
 }
 
@@ -130,7 +123,7 @@ const route = {
     'sendSealed (by key) and sendSealedTo (by token) to ONE recipient. Every state involved is here, also the ones the code ignores: those show as «any». If the other end is on this machine, the local channel is opened before deciding (_openLocal) and shows as «local socket».'),
   concern: 'transport.route',
   // Cómo se lee el árbol: primero qué canal hay abierto, después el tamaño, y así.
-  order: ['channel', 'size', 'addressing', 'proxyConnected', 'peerOnline', 'directArrives', 'mailbox', 'payload', 'peerBinary', 'proxyBinary', 'localAvailable', 'rtcAvailable', 'bleAvailable', 'turnConfigured'],
+  order: ['channel', 'size', 'addressing', 'proxyConnected', 'peerOnline', 'directArrives', 'mailbox', 'localAvailable', 'rtcAvailable', 'bleAvailable', 'turnConfigured'],
   // Lo que delata que un código elige camino por su cuenta, fuera de esta función.
   signals: [
     { pattern: String.raw`\bnet\.(connect|createConnection|createServer)\(`, why: L('abre un socket local: elige el escalón 1 por su cuenta', 'opens a local socket: picks step 1 on its own') },
@@ -143,7 +136,6 @@ const route = {
   inputs: {
     addressing: { source: L('quien llama: sendSealedTo (token) o sendSealed (llave)', 'the caller: sendSealedTo (token) or sendSealed (key)'), label: L('Dirigido por', 'Addressed by'), values: ['token', 'pubkey'], valueLabels: { token: 'token', pubkey: L('llave', 'key') } },
     size: { source: 'client.js: _measure + sizeClass', label: L('Tamaño', 'Size'), values: ['direct-part', 'proxy-part', 'bigger'], valueLabels: { 'direct-part': '≤ 48 KB', 'proxy-part': '≤ 768 KB', bigger: '> 768 KB' } },
-    payload: { source: 'client.js: _measure (hasBinary)', label: L('Contenido', 'Content'), values: ['text', 'bytes'], valueLabels: { text: L('texto', 'text'), bytes: L('bytes (archivo)', 'bytes (file)') } },
     localAvailable: { source: L('opción `local: true` de quien crea el cliente (Node)', '`local: true` option of whoever creates the client (Node)'), label: L('Socket local encendido aquí', 'Local socket on here'), values: [true, false], valueLabels: yesNo },
     proxyConnected: { source: 'client.js: _proxyOpen', label: L('Conectado al proxio', 'Connected to the proxy'), values: [true, false], valueLabels: yesNo },
     rtcAvailable: { source: L('opción enableWebRTC de quien crea el cliente; en Node, @dotrino/webrtc instalado', 'enableWebRTC option of whoever creates the client; in Node, @dotrino/webrtc installed'), label: L('WebRTC disponible aquí', 'WebRTC available here'), values: [true, false], valueLabels: yesNo },
@@ -157,8 +149,6 @@ const route = {
       valueLabels: { socket: L('socket local', 'local socket'), 'rtc-direct': L('WebRTC directo', 'direct WebRTC'), bluetooth: 'Bluetooth', 'rtc-turn': 'WebRTC TURN', none: L('ninguno', 'none') },
     },
     peerOnline: { source: L('token = conectado; por llave, locate()', 'token = online; by key, locate()'), label: L('Destinatario conectado', 'Recipient online'), values: [true, false], valueLabels: yesNo },
-    peerBinary: { source: L('saludo de la otra punta (speaks)', 'greeting of the other end (speaks)'), label: L('Destinatario entiende bytes', 'Recipient takes bytes'), values: [true, false], valueLabels: yesNo },
-    proxyBinary: { source: L('caps del proxio', 'proxy caps'), label: L('Proxio admite bytes', 'Proxy takes bytes'), values: [true, false], valueLabels: yesNo },
     directArrives: { from: [{ decision: 'transport.signal', output: 'delivered' }], source: L('la red; necesita que la señal llegue', 'the network; needs the signal to arrive'), label: L('Esperando, se abre un directo', 'Waiting, a direct one opens'), values: [true, false], valueLabels: yesNo },
   },
   outputs: {
@@ -178,7 +168,7 @@ const route = {
       label: L('Si el canal se cae a mitad', 'If the channel drops midway'), values: ['proxy', 'error', 'n/a'],
       valueLabels: { proxy: L('sigue por el proxio', 'goes on via proxy'), error: 'error (direct-lost)', 'n/a': '—' },
     },
-    error: { label: 'Error', values: ['none', 'needs-direct-or-config', 'NOT_CONNECTED', 'peer-no-binary', 'no-binary-support'], valueLabels: { none: '—' } },
+    error: { label: 'Error', values: ['none', 'needs-direct-or-config', 'NOT_CONNECTED'], valueLabels: { none: '—' } },
   },
   impossible: [
     { addressing: 'token', peerOnline: false },                    // un token es una conexión viva
@@ -191,8 +181,6 @@ const route = {
     { directArrives: true, rtcAvailable: false, bleAvailable: false },
     // Con un canal ya abierto no hay nada que esperar: «se abre» no cambia nada.
     { directArrives: true, channel: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn'] },
-    // Lo que no lleva bytes no pregunta por bytes: se fija en «sí» para no duplicar filas.
-    { payload: 'text', peerBinary: false }, { payload: 'text', proxyBinary: false },
   ],
   decide: decideRoute,
 }

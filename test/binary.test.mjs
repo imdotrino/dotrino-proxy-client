@@ -26,7 +26,6 @@ async function pairOfClients ({ caps = ['binary'], sealingA = null, sealingB = n
   const a = new WebSocketProxyClient({ url: 'wss://x', enableWebRTC: false, requireSealed: true, sealing: sealingA })
   a.sent = []
   a._sendRaw = function (frame) {
-    if (frame.message instanceof Uint8Array) this._needBinaryProxy()
     this.sent.push(frame)
   }
   a.ws = { readyState: 1 }
@@ -188,17 +187,6 @@ test('by the mailbox, a file arrives as bytes: one object in the bucket, one sma
   assert.equal(received[0].meta.viaMailbox, true)
 })
 
-test('a proxy without binary frames is reported before anything is sent', async () => {
-  const { a, keyB } = await pairOfClients({ caps: ['offline-queue'] })
-  await assert.rejects(
-    a.sendSealedTo('B', { file: { data: fileBytes(10) } }, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
-    (e) => e.code === 'no-binary-support')
-  await assert.rejects(
-    a.sendSealed(['PK-B'], { file: { data: fileBytes(10) } }, { peerEncPub: keyB.encPub }),
-    (e) => e.code === 'no-binary-support')
-  assert.equal(a.sent.length, 0)
-})
-
 test('with the browser vault: only the message key goes through it, once per message', async () => {
   const vaultA = await fakeVault()
   const vaultB = await fakeVault()
@@ -296,37 +284,13 @@ test('the direct channel carries bytes, and an ArrayBuffer is delivered as bytes
   assert.ok(DIRECT_PART_BYTES + 16 * 1024 <= 64 * 1024)
 })
 
-test('the greeting says it understands bytes; to one that did not, bytes are refused before sending', async () => {
-  const { a, keyB } = await pairOfClients()
+test('bytes go to everyone: a greeting without `speaks` does not stop them', async () => {
+  const { a, keyB } = await pairOfClients({ caps: ['offline-queue'] })
   a._proxySendOne = () => {}
-  assert.equal(a.speaks('B'), null, 'without a greeting nobody knows')
-  // An older client greets without `speaks`.
   a._onHello('B', { t: '__cc_hello__', publickey: 'PK-B' })
   assert.equal(a.speaks('B'), false)
-  assert.equal(a.speaks('PK-B'), false)
-  await assert.rejects(
-    a.sendSealedTo('B', { file: { data: fileBytes(10) } }, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
-    (e) => e.code === 'peer-no-binary')
-  await assert.rejects(
-    a.sendSealed(['PK-B'], { file: { data: fileBytes(10) } }, { peerEncPub: keyB.encPub }),
-    (e) => e.code === 'peer-no-binary')
-  assert.equal(a.sent.length, 0)
-  // Text still goes.
-  await a.sendSealedTo('B', { text: 'hola' }, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
-  assert.equal(a.sent.length, 1)
-
-  // One that says it does: bytes go.
-  a._onHello('C', { t: '__cc_hello__', publickey: 'PK-C', speaks: ['binary'] })
-  assert.equal(a.speaks('C'), true)
-  await a.sendSealedTo('C', { file: { data: fileBytes(10) } }, { peerPubkey: 'PK-C', peerEncPub: keyB.encPub })
+  await a.sendSealedTo('B', { file: { data: fileBytes(10) } }, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
   assert.ok(a.sent.at(-1).message instanceof Uint8Array)
-
-  // B updates: its NEW connection says it does, and that is what counts by token, even though
-  // its identity was remembered as not understanding bytes.
-  a._onHello('B2', { t: '__cc_hello__', publickey: 'PK-B', speaks: ['binary'] })
-  await a.sendSealedTo('B2', { file: { data: fileBytes(10) } }, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
-  assert.ok(a.sent.at(-1).message instanceof Uint8Array)
-  assert.equal(a.speaks('PK-B'), true)
 })
 
 test('my own greeting announces binary', () => {

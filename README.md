@@ -191,17 +191,10 @@ Cómo:
   partes de `DIRECT_PART_BYTES` (48 KB) y `PROXY_PART_BYTES` (768 KB), que es también lo más
   que pasa por el proxio (`QUEUE_MAX_BYTES` = `RELAY_MAX_BYTES` = `PROXY_PART_BYTES`).
 
-Lo que **no** lleva bytes sale en texto, igual que antes: las piezas que no saben de esto (las
-apps nativas, versiones anteriores) siguen hablando con todos para lo de siempre. Un mensaje
-con bytes necesita un proxio que anuncie `binary` en sus `caps` (`websocket-proxy` ≥ 1.6.0);
-si no, se lanza `no-binary-support` antes de mandar nada.
-
-**Quien recibe dice si entiende bytes** (0.36.0+): el saludo (`helloTo`) lleva
-`speaks: ['binary']`, y `client.speaks(tokenOrPubkey)` devuelve `true`, `false` o `null` (no ha
-saludado). A quien saludó sin decirlo (una versión anterior, una app nativa) no se le mandan
-bytes: se lanza `peer-no-binary` antes de mandar nada, para que la app lo diga. Si todavía no
-ha saludado no se sabe, y se manda. La idea del dueño es que **todo pase a binario con el
-tiempo**: esta lista es por donde se sabrá quién ya puede.
+Lo que **no** lleva bytes sale en texto. **Toda la red habla ya binario** (2026-12-10): un
+mensaje con bytes sale sin preguntar antes al proxio ni a la otra punta. El saludo (`helloTo`)
+sigue llevando `speaks: ['binary', 'parts']`, y `client.speaks(tokenOrPubkey)` devuelve `true`,
+`false` o `null` (no ha saludado), pero ya no frena ningún envío.
 
 ## TURN del perfil (0.53.0+)
 
