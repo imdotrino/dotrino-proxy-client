@@ -107,9 +107,9 @@ alguien que no es de la cuenta: `cdn-not-my-device`.
 | Pieza | Guarda | Pide |
 |---|---|---|
 | `@dotrino/proxy-client` ≥ 0.66.0 | con `cdnStore` (`fileCdnStore` de `@dotrino/proxy-client/cdn-file` en Node; `memoryCdnStore` en memoria) lo que manda; ≥ 0.67.0, también lo recibido para la cuenta | con `accountMembers`, solo; ≥ 0.67.0 entiende `item`; ≥ 0.68.0 por la escalera y al descubrir en la red local |
-| `@dotrino/remote-agent` ≥ 0.55.0 (terminal) | sí, en disco | sí |
-| `dotrino-native` ≥ 0.69.0 (Android, iOS) | ≥ 0.70.0: lo recibido para la cuenta, en memoria (`Cdn.Store`) | sí, con `SealedSession.accountMembers`; ≥ 0.70.0 entiende `item` |
-| messenger ≥ 0.16.0 (PWA, Android 39, iOS 26) | ≥ 0.17.0 (PWA, Android 40, iOS 27): en memoria, mientras está abierta | sí |
+| `@dotrino/remote-agent` ≥ 0.55.0 (terminal ≥ 0.70.0 por la escalera) | sí, en disco | sí |
+| `dotrino-native` ≥ 0.69.0 (Android, iOS) | ≥ 0.70.0: lo recibido para la cuenta, en memoria (`Cdn.Store`) | sí, con `SealedSession.accountMembers`; ≥ 0.70.0 entiende `item`; ≥ 0.71.0 por la escalera y al descubrir en la red local |
+| messenger ≥ 0.16.0 (PWA, Android 39, iOS 26) | ≥ 0.17.0 (PWA; Android 40 e iOS 27 con 0.18.0): en memoria, mientras está abierta | sí |
 | bóveda (`dotrino-vault`) | **pendiente** | — |
 
 ## Lo que no hace (todavía)
