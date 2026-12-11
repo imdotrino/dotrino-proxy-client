@@ -71,3 +71,20 @@ test('sendToOrQueue: sin saber de quién es el token no manda, y con requireSeal
   assert.throws(() => c.sendToOrQueue('T', { a: 1 }, { peerPubkey: 'PK' }), (e) => e.code === 'unsealed')
   assert.equal(c.sent.length, 0)
 })
+
+// Por pubkey, sin app el proxio no timbra a ninguna app con nombre (proxio ≥ 1.14.0): el repliegue
+// lleva la app que se pidió, o la que dijo el saludo de ese token.
+test('sendToOrQueue: el repliegue por pubkey lleva la app (la pedida, o la del saludo del token)', () => {
+  const c = new WebSocketProxyClient({ url: 'wss://x', enableWebRTC: false })
+  c.sent = []
+  c._sendRaw = (frame) => { c.sent.push(frame) }
+  c.ws = { readyState: 1 }
+  c.token = 'MIO'
+  c.sendToOrQueue('VIEJO', { type: 'ra.data', env: 'x' }, { peerPubkey: 'PK-OTRO', app: 'agent' })
+  c._handleFrame(JSON.stringify({ type: 'message_sent', id: c.sent[0].id, failed: ['VIEJO'] }))
+  assert.equal(c.sent[1].app, 'agent')
+  c._tokenApps.set('OTRO-T', 'messenger')
+  c.sendToOrQueue('OTRO-T', { type: 'ra.data', env: 'y' }, { peerPubkey: 'PK-OTRO' })
+  c._handleFrame(JSON.stringify({ type: 'message_sent', id: c.sent[2].id, failed: ['OTRO-T'] }))
+  assert.equal(c.sent[3].app, 'messenger')
+})

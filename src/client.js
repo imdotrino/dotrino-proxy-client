@@ -1467,12 +1467,12 @@ export class WebSocketProxyClient {
    * @param {any} payload
    * @param {{ peerPubkey:string }} opts
    */
-  sendToOrQueue (token, payload, { peerPubkey } = /** @type {any} */ ({})) {
+  sendToOrQueue (token, payload, { peerPubkey, app } = /** @type {any} */ ({})) {
     if (!token || !peerPubkey) {
       throw errorWithCode('sendToOrQueue: needs the token and whose it is (peerPubkey)', 'no-peer-identity')
     }
     if (!this._queueBehindParts([token], payload, peerPubkey).length) return
-    this._sendToTokenOrQueue(token, payload, peerPubkey)
+    this._sendToTokenOrQueue(token, payload, peerPubkey, { app })
   }
 
   /**
@@ -1551,9 +1551,10 @@ export class WebSocketProxyClient {
    * @param {string} token
    * @param {any} envelope
    * @param {string} peerPubkey
-   * @param {{ queueFallback?: boolean, skipDirect?: boolean }} [opts]
+   * @param {{ queueFallback?: boolean, skipDirect?: boolean, app?: string | null }} [opts]  `app`: a
+   *   qué app va si sale por la pubkey; sin ella, la que dijo el saludo de ese token
    */
-  _sendToTokenOrQueue (token, envelope, peerPubkey, { queueFallback = true, skipDirect = false } = {}) {
+  _sendToTokenOrQueue (token, envelope, peerPubkey, { queueFallback = true, skipDirect = false, app = null } = {}) {
     if (this.requireSealed && !this._isSealed(envelope)) {
       throw errorWithCode('requireSealed: refusing to send a directed message in the clear — use sendSealedTo()', 'unsealed')
     }
@@ -1562,7 +1563,7 @@ export class WebSocketProxyClient {
     const id = `msg_${this._nextId++}`
     const timer = setTimeout(() => this._tokenWatch.delete(id), 15000)
     timer.unref?.()
-    this._tokenWatch.set(id, { token, envelope, peerPubkey, timer, queueFallback })
+    this._tokenWatch.set(id, { token, envelope, peerPubkey, timer, queueFallback, app: checkApp(app) || this._tokenApps.get(token) || null })
     try {
       this._sendRaw({ to: [token], message: messageStr, id })
     } catch (e) {
@@ -1589,7 +1590,8 @@ export class WebSocketProxyClient {
       this._emit('error', { type: 'client', error: 'the peer left in the middle of a message too big to wait in the proxy', code: 'too-big-for-queue', peerPubkey: w.peerPubkey })
       return
     }
-    try { this._sendByPubkeyRaw([w.peerPubkey], w.envelope) } catch (e) { this._emit('error', { type: 'client', error: /** @type {{ message?: string }} */ (e).message, code: codeOf(e) }) }
+    // A LA MISMA APP: por pubkey, sin app el proxio no timbra a ninguna (proxio ≥ 1.14.0).
+    try { this._sendByPubkeyRaw([w.peerPubkey], w.envelope, w.app ? { app: w.app } : {}) } catch (e) { this._emit('error', { type: 'client', error: /** @type {{ message?: string }} */ (e).message, code: codeOf(e) }) }
   }
 
   // ---------- el saludo: de quién es este token ----------

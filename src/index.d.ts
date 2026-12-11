@@ -380,7 +380,7 @@ export class WebSocketProxyClient {
    * Prefers the direct channel; if the token is dead the same message goes out by
    * `peerPubkey` and `token_gone` fires. `sendByPubkey` never upgrades to WebRTC.
    */
-  sendToOrQueue (token: string, payload: any, opts: { peerPubkey: string }): void
+  sendToOrQueue (token: string, payload: any, opts: { peerPubkey: string, app?: string }): void
   /** Ask the proxy for a short pairing code that points at this connection. It expires in minutes and burns on use. */
   requestPairingCode (opts?: { ttlMs?: number }): Promise<{ code: string; expiresAt: number; node: string }>
   /**
