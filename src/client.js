@@ -56,7 +56,7 @@ const LAN_SKIP_MS = 2 * 60_000
 /**
  * Un mensaje por token que, si el token murió, sale por pubkey (`_tokenFailed`).
  * @typedef {{ token: string, envelope: any, peerPubkey: string,
- *   timer: ReturnType<typeof setTimeout>, queueFallback: boolean }} TokenWatch
+ *   timer: ReturnType<typeof setTimeout>, queueFallback: boolean, app: string | null }} TokenWatch
  */
 /**
  * Un mensaje medido para sus topes: su paquete si lleva bytes, su JSON si no.
@@ -1465,7 +1465,7 @@ export class WebSocketProxyClient {
    *
    * @param {string} token
    * @param {any} payload
-   * @param {{ peerPubkey:string }} opts
+   * @param {{ peerPubkey:string, app?:string }} opts  `app`: a qué app va si sale por la pubkey
    */
   sendToOrQueue (token, payload, { peerPubkey, app } = /** @type {any} */ ({})) {
     if (!token || !peerPubkey) {
