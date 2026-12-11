@@ -85,10 +85,19 @@ siempre (`@dotrino/profile/friends` compara esa llave con la de `fromPubkey`).
 4. El que guarda **olvida** lo de `have` y **manda tal cual** lo de `want` al token, como un mensaje
    normal. Lo de `want` se sigue guardando hasta que un `reply` posterior lo dé por recibido.
 
-Las respuestas (`offer`, `reply` y lo que se vuelve a mandar) van **al token** de quien preguntó.
-Entre dos proxios federados el mensaje llega sin token (`from: null`): entonces van **por su llave,
-efímeras**, con la app de quien las recibe (`app` del `ask` para el `offer`, la del sobre para lo que
-se vuelve a mandar, `cdn` si no hay).
+**Por la escalera (0.68.0).** Todo lo del CDN (`ask`, `offer`, `reply`, lo que se vuelve a mandar
+y los `item`) sale por el camino más directo que haya: al token de quien preguntó por su mejor canal
+abierto (socket local, WebRTC directo, Bluetooth, WebRTC por TURN), y si no hay, por el proxio. Sin
+token (entre dos proxios federados llega `from: null`) se usa el canal directo abierto con esa llave,
+y si no hay, va **por su llave, efímero**, con la app de quien lo recibe (`app` del `ask` para el
+`offer`, la del sobre para lo que se vuelve a mandar, `cdn` si no hay). Nunca espera a que se abra
+un canal. Lo que llega por un canal directo pasa por lo mismo que lo del proxio: lo del CDN no sube a
+la app, y lo demás cuenta como recibido y se guarda para los otros aparatos si va también para ellos.
+
+**Preguntar al descubrir (0.68.0).** Cuando un aparato de la cuenta aparece cerca (su `hi` en la red
+local, que va cifrado con su llave, o su saludo por el socket de esta máquina), se le manda un `ask`
+en el acto, una vez por minuto como mucho. En el navegador no hay UDP: la web pregunta al
+identificarse y cuando le llega algo de otro aparato de la cuenta.
 
 Una lista que no es de huellas se rechaza entera (`cdn-bad-offer`, `cdn-bad-reply`). Un `offer` de
 alguien que no es de la cuenta: `cdn-not-my-device`.
@@ -97,7 +106,7 @@ alguien que no es de la cuenta: `cdn-not-my-device`.
 
 | Pieza | Guarda | Pide |
 |---|---|---|
-| `@dotrino/proxy-client` ≥ 0.66.0 | con `cdnStore` (`fileCdnStore` de `@dotrino/proxy-client/cdn-file` en Node; `memoryCdnStore` en memoria) lo que manda; ≥ 0.67.0, también lo recibido para la cuenta | con `accountMembers`, solo; ≥ 0.67.0 entiende `item` |
+| `@dotrino/proxy-client` ≥ 0.66.0 | con `cdnStore` (`fileCdnStore` de `@dotrino/proxy-client/cdn-file` en Node; `memoryCdnStore` en memoria) lo que manda; ≥ 0.67.0, también lo recibido para la cuenta | con `accountMembers`, solo; ≥ 0.67.0 entiende `item`; ≥ 0.68.0 por la escalera y al descubrir en la red local |
 | `@dotrino/remote-agent` ≥ 0.55.0 (terminal) | sí, en disco | sí |
 | `dotrino-native` ≥ 0.69.0 (Android, iOS) | ≥ 0.70.0: lo recibido para la cuenta, en memoria (`Cdn.Store`) | sí, con `SealedSession.accountMembers`; ≥ 0.70.0 entiende `item` |
 | messenger ≥ 0.16.0 (PWA, Android 39, iOS 26) | ≥ 0.17.0 (PWA, Android 40, iOS 27): en memoria, mientras está abierta | sí |

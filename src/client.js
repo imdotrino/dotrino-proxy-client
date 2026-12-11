@@ -110,6 +110,8 @@ const CDN_SEEN_MAX = 5000
 const CDN_PRUNE_MS = 60 * 60 * 1000
 /** La app del cable de un `ask` cuando este cliente no dijo la suya. */
 const CDN_APP = 'cdn'
+/** A un aparato que aparece cerca (su `hi` se repite cada 30 s) se le pregunta como mucho una vez por minuto. */
+const CDN_FOUND_MS = 60_000
 
 export class WebSocketProxyClient {
   /** @param {WebSocketProxyClientOptions} [options] */
@@ -355,7 +357,7 @@ export class WebSocketProxyClient {
     this._rtc = this.enableWebRTC ? new WebRTCManager({
       getSelfToken: () => this.token,
       signalSend: (to, payload) => this._signalSend(to, payload),
-      deliverMessage: (from, parsed, meta) => this._deliver(from, parsed, meta),
+      deliverMessage: (from, parsed, meta) => this._deliverDirect(from, parsed, meta),
       emit: (event, ...args) => {
         // UN CANAL QUE SE CAE SE VUELVE A INTENTAR. Sin esto, el «un intento y no más» de
         // `_upgradeDirect` sería para siempre: una desconexión momentánea condenaría a ese
@@ -388,7 +390,7 @@ export class WebSocketProxyClient {
     this._ble = this._bleOption ? new BluetoothManager({
       getSelfToken: () => this.token,
       signalSend: (to, payload) => this._signalSend(to, payload),
-      deliverMessage: (from, parsed, meta) => this._deliver(from, parsed, meta),
+      deliverMessage: (from, parsed, meta) => this._deliverDirect(from, parsed, meta),
       emit: (event, ...args) => this._emit(event, ...args),
       count: (dir, token, bytes, route) =>
         this._traffic.peer(dir, route, { token, pubkey: this._tokenPubkeys.get(token) || null }, bytes),
@@ -413,7 +415,7 @@ export class WebSocketProxyClient {
       verify: verifyData,
       samePubkey,
       onPeer: (peer) => this._onLocalPeer(peer),
-      deliverMessage: (from, parsed, meta) => this._deliver(from, parsed, meta),
+      deliverMessage: (from, parsed, meta) => this._deliverDirect(from, parsed, meta),
       emit: (event, ...args) => this._emit(event, ...args),
       count: (dir, token, bytes, route) =>
         this._traffic.peer(dir, route, { token, pubkey: this._tokenPubkeys.get(token) || null }, bytes),
@@ -441,6 +443,8 @@ export class WebSocketProxyClient {
     /** @type {Map<string, ReturnType<typeof setTimeout>>} un `ask` aplazado por aparato de la cuenta */
     this._cdnAskTimers = new Map()
     this._cdnPrunedAt = 0
+    /** @type {Map<string, number>} cuándo se le preguntó a un aparato que apareció cerca */
+    this._cdnFoundAt = new Map()
     /** @type {import('./lan/signals.js').LanSignals | null} */
     this._lanSig = null
     /** @type {Promise<void> | null} */
@@ -529,6 +533,9 @@ export class WebSocketProxyClient {
         samePubkey,
         onPeer: (/** @type {string} */ pub, /** @type {{ token: string | null }} */ info) => {
           if (info.token) this._tokenPubkeys.set(info.token, pub)
+          // Un aparato de la cuenta en esta red (el `hi` va cifrado con su llave: es él): se le
+          // pregunta YA qué guarda para mí (cdn.js), sin esperar a identificarse ni a los 30 s.
+          this._cdnAskFound(pub)
         },
         onSignal: (/** @type {string} */ pub, /** @type {string | null} */ token, /** @type {any} */ body) => {
           if (!token || !body || typeof body !== 'object') return
@@ -637,6 +644,8 @@ export class WebSocketProxyClient {
       })
     }
     this._emit('peer_identity', token, pubkey)
+    // En esta misma máquina y de mi cuenta: lo que guarde para mí, ahora (cdn.js).
+    this._cdnAskFound(pubkey)
   }
 
   /**
@@ -2251,6 +2260,56 @@ export class WebSocketProxyClient {
   }
 
   /**
+   * Lo que llega por un CANAL DIRECTO (socket local, WebRTC, Bluetooth) pasa por lo mismo que lo
+   * del proxio antes de subir a la app: lo del CDN es del transporte y no sube, y lo demás se
+   * apunta como recibido (y se guarda para mis otros aparatos si va también para ellos). Quién es
+   * lo dice el token: en el socket local y en la red local se autenticó; por WebRTC lo dijo su
+   * saludo, y por eso lo que se da por aquí son sobres que solo abre su destinatario.
+   * @param {string} from @param {any} parsed @param {MessageMeta} meta
+   */
+  _deliverDirect (from, parsed, meta) {
+    const fromPk = this._tokenPubkeys.get(from) || null
+    if (parsed && !(parsed instanceof Uint8Array) && typeof parsed === 'object' && parsed.t === CDN_TAG) {
+      this._onCdn(from, fromPk, parsed)
+      return
+    }
+    const raw = meta?.raw ?? (parsed instanceof Uint8Array ? parsed : null)
+    if (this._accountMembers && raw != null) {
+      this._cdnNoteSeen(raw, fromPk)
+      if (fromPk) this._cdnKeepReceived(raw, fromPk)
+    }
+    this._deliver(from, parsed, { ...meta, fromPubkey: meta?.fromPubkey ?? fromPk })
+  }
+
+  /**
+   * POR LA ESCALERA, también lo del CDN: si con ese aparato hay un canal directo (o se sabe su
+   * token), por el mejor camino abierto, y si no, por su llave y en vivo. Nunca espera a que se
+   * abra un canal: sale por donde se pueda ahora y la conexión mejora por debajo.
+   * @param {string} pub @param {string | null} token @param {string | Uint8Array} wire @param {string | null} app
+   */
+  _cdnSend (pub, token, wire, app) {
+    const t = token || this._directTokenFor(pub, app ?? this.app)
+    if (t) this._sendNow([t], wire)
+    else this._sendByPubkeyRaw([pub], wire, { ephemeral: true, app: app || CDN_APP })
+  }
+
+  /**
+   * Un aparato de mi cuenta acaba de aparecer cerca (red local, esta máquina): se le pregunta en
+   * el acto. Como su `hi` se repite, una vez por minuto como mucho.
+   * @param {string} pub
+   */
+  _cdnAskFound (pub) {
+    if (!this._accountMembers || !this.myPublickey || samePubkey(pub, this.myPublickey)) return
+    const k = recipientKey(pub)
+    const now = Date.now()
+    if (now - (this._cdnFoundAt.get(k) || 0) < CDN_FOUND_MS) return
+    this._cdnFoundAt.set(k, now)
+    this._cdnMembers()
+      .then((mine) => { if (mine.some((m) => samePubkey(m, pub))) return this.cdnAsk([pub]) })
+      .catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-ask-failed', error: e }))
+  }
+
+  /**
    * Apunta que esto ya llegó (su huella), para contestar a un `offer`. Y si vino de otro aparato
    * de la cuenta, le pregunta al rato qué tiene: es lo que le confirma lo que ya tengo, y lo que
    * trae lo que se haya perdido por el camino.
@@ -2292,7 +2351,7 @@ export class WebSocketProxyClient {
       // Del transporte y efímero: si ese aparato no está, no hay nada que esperar en la cola.
       // La app del cable es la mía; sin app, `cdn`: lo reciben las conexiones sin app (los
       // agentes Node, que son los que guardan) y no timbra a ninguna.
-      this._sendByPubkeyRaw([pub], { t: CDN_TAG, op: 'ask', app: this.app || null }, { ephemeral: true, app: this.app || CDN_APP })
+      this._cdnSend(pub, null, JSON.stringify({ t: CDN_TAG, op: 'ask', app: this.app || null }), this.app || null)
     }
   }
 
@@ -2304,13 +2363,11 @@ export class WebSocketProxyClient {
   async _onCdn (from, fromPk, m) {
     const fail = (/** @type {string} */ code) => this._emit('error', { type: 'cdn', code, from })
     if (typeof fromPk !== 'string' || !fromPk) return fail('cdn-no-sender')
-    // Al token si lo hay. Entre dos proxios federados llega sin token (`from: null`): entonces por
-    // la llave, efímero (si ya no está, no hay nada que esperar) y a la app que toca.
+    // Por la escalera (`_cdnSend`): a su token por el mejor camino abierto. Entre dos proxios
+    // federados llega sin token (`from: null`): por el canal directo con esa llave si lo hay, y si
+    // no por la llave, efímero (si ya no está, no hay nada que esperar) y a la app que toca.
     /** @param {string | Uint8Array} wire @param {string | null} app */
-    const sendBack = (wire, app) => {
-      if (typeof from === 'string' && from) this._sendRaw({ to: [from], message: wire })
-      else this._sendByPubkeyRaw([fromPk], wire, { ephemeral: true, app: app || CDN_APP })
-    }
+    const sendBack = (wire, app) => this._cdnSend(fromPk, typeof from === 'string' && from ? from : null, wire, app)
     /** @param {any} msg @param {string | null} app */
     const reply = (msg, app) => sendBack(JSON.stringify({ t: CDN_TAG, ...msg }), app)
     try {

@@ -278,3 +278,43 @@ test('sealedFor y wrapKeyOf: el contrato del sobre v2 (vector de encKeyId de @do
   assert.equal(sealedFor('{"v":1,"sealed":{"ct":"x","epk":{}}}'), null, 'el sobre viejo no dice para quién')
   assert.equal(sealedFor('no es json'), null)
 })
+
+// ── Por la escalera, y preguntar al descubrir (dueño, 2026-12-11) ──
+
+test('lo del CDN que llega por un canal directo no sube a la app y se atiende', async () => {
+  const { a, b } = await twoApps()
+  b._tokenPubkeys.set('A', 'PK-A')
+  const before = b.wire.length
+  const offer = JSON.stringify({ t: CDN_TAG, op: 'offer', h: [] })
+  b._deliverDirect('A', JSON.parse(offer), { raw: offer, via: 'webrtc' })
+  await settle()
+  assert.equal(b.delivered.length, 0, 'no llegó a la app')
+  assert.ok(a.wire.slice(0).some((w) => typeof w === 'string' && w.includes('"op":"reply"')), 'contestó el reply')
+  assert.equal(b.wire.length, before)
+})
+
+test('con un canal directo abierto, lo del CDN sale por él y no por el proxio', async () => {
+  const { a, b } = await twoApps()
+  const direct = []
+  b._rtc = { isOpen: () => true, peers: new Map(), trySend: (_t, w) => { direct.push(w); return true } }
+  b._tokenPubkeys.set('A', 'PK-A')
+  b._tokensFor = (pk) => (pk === 'PK-A' ? ['A'] : [])
+  const proxied = a.wire.length
+  await b.cdnAsk(['PK-A'])
+  await settle()
+  assert.equal(direct.length, 1)
+  assert.match(direct[0], /"op":"ask"/)
+  assert.equal(a.wire.length, proxied, 'el proxio no lo llevó')
+})
+
+test('un aparato de la cuenta que aparece cerca recibe un ask en el acto, y una vez por minuto', async () => {
+  const { a, b } = await twoApps()
+  const asks = () => a.wire.filter((w) => typeof w === 'string' && w.includes('"op":"ask"')).length
+  b._cdnAskFound('PK-A')
+  b._cdnAskFound('PK-A')
+  await settle()
+  assert.equal(asks(), 1)
+  b._cdnAskFound('PK-EXTRAÑO')
+  await settle()
+  assert.equal(asks(), 1, 'a quien no es de la cuenta no se le pregunta')
+})
