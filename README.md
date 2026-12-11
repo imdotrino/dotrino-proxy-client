@@ -6,6 +6,12 @@ Cliente WebSocket para el proxy de Dotrino. Maneja la conexión, el token efíme
 
 ## Instalación
 
+Los paquetes `@dotrino/*` no están en npmjs: salen del registro de Dotrino. Díselo a npm una vez por máquina:
+
+```bash
+npm config set @dotrino:registry https://dotrino-deps.s3.amazonaws.com/npm/
+```
+
 ```bash
 npm install @dotrino/proxy-client
 ```
