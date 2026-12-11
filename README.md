@@ -659,6 +659,10 @@ const client = getWebSocketProxyClient({
 await client.cdnAsk()   // pedir cuando la app quiera (p. ej. al volver al primer plano)
 ```
 
+Desde 0.67.0 guarda también lo que **recibe** sellado para otro aparato de su cuenta: dos apps
+abiertas de la misma cuenta son CDN la una de la otra (en el navegador, `cdnStore: memoryCdnStore()`).
+Lo que se da así llega a la app con su remitente de verdad (`fromPubkey`) y `via: 'cdn'`.
+
 Contrato (JS, Kotlin y Swift), estado y lo que todavía no hace:
 [`docs/cdn-de-la-cuenta.md`](docs/cdn-de-la-cuenta.md).
 

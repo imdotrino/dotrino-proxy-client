@@ -10,7 +10,9 @@ import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 
-import { WebSocketProxyClient, makeEncKeypair, setSealingPrimitives, memoryCdnStore, wireHash, recipientKey, CDN_TAG } from '../src/index.js'
+import { WebSocketProxyClient, makeEncKeypair, setSealingPrimitives, memoryCdnStore, wireHash, recipientKey, wrapKeyOf, sealedFor, CDN_TAG } from '../src/index.js'
+import { pack, encodeFrame } from '../src/binpack.js'
+import { BIN_SEALED } from '../src/sealing.js'
 import { fileCdnStore } from '../src/cdn-file.js'
 
 setSealingPrimitives(await import('@dotrino/identity/content'))
@@ -30,7 +32,9 @@ function net () {
       if (!t.online) continue
       t.wire.push(frame.message)
       // Entre dos proxios federados el mensaje llega sin token de origen.
-      t._handleFrame(JSON.stringify({ type: 'message', from: opts.federated ? null : from.token, from_publickey: from.myPublickey, message: frame.message }))
+      const header = { type: 'message', from: opts.federated ? null : from.token, from_publickey: from.myPublickey }
+      // Los bytes van en una trama binaria, como en el proxio de verdad.
+      t._handleFrame(frame.message instanceof Uint8Array ? encodeFrame(header, frame.message) : JSON.stringify({ ...header, message: frame.message }))
     }
   }
   const add = async ({ token, pk, ...opts }) => {
@@ -178,4 +182,99 @@ test('el almacén en disco guarda texto y bytes, olvida y caduca', async () => {
 
 test('la huella distingue texto de bytes con el mismo contenido', async () => {
   assert.notEqual(await wireHash('abc'), await wireHash(new TextEncoder().encode('abc')))
+})
+
+// ── Lo RECIBIDO también (dueño, 2026-12-11: «si abres dos messenger, el uno sí debería ser CDN del otro») ──
+
+/** Un sobre v2 de mentira envuelto para estas llaves de cifrado: lo que importa aquí es su `wrap`. */
+async function v2 (encPubs, mid) {
+  const wrap = {}
+  for (const k of encPubs) wrap[await wrapKeyOf(k)] = { iv: 'i', ct: 'c' }
+  return { app: 'messenger', sealed: { v: 2, iv: 'i', ct: mid, wrap }, from: 'ENC-ANA' }
+}
+
+/** Dos messenger de la misma cuenta (A y B, cada uno con almacén en memoria) y Ana, una amiga. */
+async function twoApps () {
+  const n = net()
+  const ana = await n.add({ token: 'ANA', pk: 'PK-ANA' })
+  /** @type {any} */ let a = null
+  /** @type {any} */ let b = null
+  a = await n.add({ token: 'A', pk: 'PK-A', app: 'messenger', cdnStore: memoryCdnStore(), accountMembers: () => [{ pub: 'PK-B', encPub: b.encPub }] })
+  b = await n.add({ token: 'B', pk: 'PK-B', app: 'messenger', cdnStore: memoryCdnStore(), accountMembers: () => [{ pub: 'PK-A', encPub: a.encPub }] })
+  // Lo que B entrega a la app, con su meta: abrir el sobre es el camino de siempre.
+  b.delivered = []
+  b._deliver = (from, payload, meta) => { b.delivered.push({ from, payload, meta }) }
+  return { n, ana, a, b }
+}
+
+test('dos apps de la cuenta: lo que una recibió para las dos, la otra se lo pide, con quién lo mandó', async () => {
+  const { ana, a, b } = await twoApps()
+  b.online = false
+  const env = await v2([a.encPub, b.encPub], 'hola-a-los-dos')
+  ana._sendByPubkeyRaw(['PK-A', 'PK-B'], env, { app: 'messenger' })
+  await settle()
+  assert.equal(b.delivered.length, 0, 'B estaba cerrado')
+  assert.equal((await a._cdnStore.list(recipientKey('PK-B'), null)).length, 1, 'A lo guardó para B')
+
+  b.online = true
+  await b.cdnAsk()
+  await settle()
+  assert.equal(b.delivered.length, 1)
+  const got = b.delivered[0]
+  assert.deepEqual(got.payload, env, 'el sobre tal cual')
+  assert.equal(got.meta.fromPubkey, 'PK-ANA', 'el remitente es Ana, no A')
+  assert.equal(got.meta.via, 'cdn')
+  assert.equal(got.meta.cdnFrom, 'PK-A')
+
+  // El siguiente `ask` lo confirma: A lo olvida y B no lo recibe dos veces.
+  await b.cdnAsk()
+  await settle()
+  assert.equal(b.delivered.length, 1)
+  assert.equal((await a._cdnStore.list(recipientKey('PK-B'), null)).length, 0)
+  assert.deepEqual(a.errors.concat(b.errors).filter((e) => e.type === 'cdn'), [])
+})
+
+test('lo recibido en bytes (sobre binario) también, en base64 dentro del item', async () => {
+  const { ana, a, b } = await twoApps()
+  b.online = false
+  const wire = pack({ bv: BIN_SEALED, k: await v2([a.encPub, b.encPub], 'bin'), iv: new Uint8Array([1, 2, 3]), ct: new Uint8Array([4, 5, 6, 7]) })
+  ana._sendRaw({ to_publickey: ['PK-A', 'PK-B'], message: wire, app: 'messenger' })
+  await settle()
+  b.online = true
+  await b.cdnAsk()
+  await settle()
+  assert.equal(b.delivered.length, 1)
+  assert.ok(b.delivered[0].payload instanceof Uint8Array)
+  assert.deepEqual([...b.delivered[0].payload], [...wire])
+  assert.equal(b.delivered[0].meta.fromPubkey, 'PK-ANA')
+})
+
+test('solo se guarda para el aparato de la cuenta que lo puede abrir', async () => {
+  const { ana, a } = await twoApps()
+  ana._sendByPubkeyRaw(['PK-A'], await v2([a.encPub], 'solo-para-A'), { app: 'messenger' })
+  await settle()
+  assert.equal((await a._cdnStore.list(recipientKey('PK-B'), null)).length, 0, 'B no está en el sobre')
+})
+
+test('lo que mandó el otro aparato de la cuenta no se le guarda a él mismo', async () => {
+  const { a, b } = await twoApps()
+  b._sendByPubkeyRaw(['PK-A'], await v2([a.encPub, b.encPub], 'de-B'), { app: 'messenger' })
+  await settle()
+  assert.equal((await a._cdnStore.list(recipientKey('PK-B'), null)).length, 0)
+})
+
+test('un item de quien no es de mi cuenta se rechaza', async () => {
+  const { b } = await twoApps()
+  b._handleFrame(JSON.stringify({ type: 'message', from: 'X', from_publickey: 'PK-EXTRAÑO', message: JSON.stringify({ t: CDN_TAG, op: 'item', from: 'PK-ANA', w: '{}' }) }))
+  await settle()
+  assert.equal(b.errors.at(-1)?.code, 'cdn-not-my-device')
+  assert.equal(b.delivered.length, 0)
+})
+
+test('sealedFor y wrapKeyOf: el contrato del sobre v2 (vector de encKeyId de @dotrino/identity)', async () => {
+  const k = '{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}'
+  assert.equal(await wrapKeyOf(k), 'a0a232c2f194a535')
+  assert.deepEqual([...sealedFor(JSON.stringify(await v2([k], 'x')))], ['a0a232c2f194a535'])
+  assert.equal(sealedFor('{"v":1,"sealed":{"ct":"x","epk":{}}}'), null, 'el sobre viejo no dice para quién')
+  assert.equal(sealedFor('no es json'), null)
 })

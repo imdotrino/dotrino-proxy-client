@@ -4,7 +4,7 @@
  * de las formas de perder un mensaje.
  *
  * Un archivo por sobre y destinatario: `<dir>/<id del destinatario>/<huella>`. Dentro, 4 bytes con
- * el largo de la cabecera, la cabecera en JSON (`to`, `app`, `ts`, `bin`) y el cable tal cual. Lo
+ * el largo de la cabecera, la cabecera en JSON (`to`, `app`, `ts`, `bin` y `from` si lo guardó por recibirlo) y el cable tal cual. Lo
  * guardado son SOBRES SELLADOS: no hay nada en claro que leer, pero la carpeta es solo del usuario
  * igual (0700 / 0600), como el resto de lo del agente.
  *
@@ -36,7 +36,7 @@ export function fileCdnStore (dir, { keepMs = CDN_KEEP_MS, maxBytes = CDN_MAX_BY
     const n = buf.readUInt32BE(0)
     const head = JSON.parse(buf.subarray(4, 4 + n).toString('utf8'))
     const body = buf.subarray(4 + n)
-    return { h: path.basename(file), to: head.to, app: head.app ?? null, ts: head.ts, wire: head.bin ? new Uint8Array(body) : body.toString('utf8') }
+    return { h: path.basename(file), to: head.to, app: head.app ?? null, ts: head.ts, wire: head.bin ? new Uint8Array(body) : body.toString('utf8'), ...(head.from ? { from: head.from } : {}) }
   }
 
   /** Todos los archivos, con su fecha y tamaño. */
@@ -61,7 +61,7 @@ export function fileCdnStore (dir, { keepMs = CDN_KEEP_MS, maxBytes = CDN_MAX_BY
       const file = fileOf(item.to, item.h)
       await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
       const bin = typeof item.wire !== 'string'
-      const head = Buffer.from(JSON.stringify({ to: item.to, app: item.app ?? null, ts: item.ts, bin }), 'utf8')
+      const head = Buffer.from(JSON.stringify({ to: item.to, app: item.app ?? null, ts: item.ts, bin, ...(item.from ? { from: item.from } : {}) }), 'utf8')
       const len = Buffer.alloc(4)
       len.writeUInt32BE(head.length, 0)
       const body = bin ? Buffer.from(/** @type {Uint8Array} */ (item.wire)) : Buffer.from(/** @type {string} */ (item.wire), 'utf8')

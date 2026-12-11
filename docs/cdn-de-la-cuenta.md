@@ -44,6 +44,31 @@ cuando el destinatario dice que lo tiene, o si el almacén pasa de 256 MB (lo m�
 
 Lo que sale por un canal directo no se guarda: llegó en vivo o falló en voz alta.
 
+### Guardar lo recibido (0.67.0)
+
+> Dueño, 2026-12-11: «si abres dos messenger, el uno sí debería ser CDN del otro».
+
+Un aparato con almacén **y** `accountMembers` guarda también lo que **le llega** por el proxio, si
+el sobre va además para otro aparato de su cuenta: `{ h, to, app, ts, wire, from }`, con `from` el
+`from_publickey` que puso el proxio. Para saber para quién va se mira el `wrap` del sobre v2 (texto,
+o la `k` de un sobre binario): sus llaves son `encKeyId` de la llave de cifrado de cada destinatario
+(SHA-256 del JWK canónico `{crv,kty,x,y}`, hex, 16 caracteres; vector en las pruebas). Se guarda
+solo para los miembros cuya `encPub` está ahí. No se guarda:
+
+- un sobre que no es v2 (el viejo de una sola llave no dice para quién va);
+- para un miembro sin `encPub` en el acta (no se puede comprobar);
+- para el aparato que lo mandó;
+- un cable de más de 512 KB (al darlo va en base64 y tiene que caber en los 768 KB del proxio).
+
+Al darlo (`want`), lo que mandó el propio aparato sale tal cual, como antes. Lo recibido va dentro
+de un **`item`**, porque el proxio pondría como remitente al que lo guarda:
+`{ t, op: "item", from, app, w: "<cable de texto>" }` o `{ …, b: "<cable binario en base64url>" }`.
+El que lo recibe comprueba que el `item` viene de un aparato de su cuenta (`cdn-not-my-device`), lo
+descarta si ya tenía esa huella, y lo entrega a la app como un mensaje más con
+`fromPubkey: from`, `via: "cdn"`, `cdnFrom: <el que lo guardó>` y `queued: true`. No hace falta
+creerle al que lo guarda: el sobre lo selló la llave del remitente, y la app lo comprueba igual que
+siempre (`@dotrino/profile/friends` compara esa llave con la de `fromPubkey`).
+
 ### Pedir (el que recibe)
 
 1. **`ask`** — el que recibe, a cada aparato de su cuenta (`accountMembers`), por pubkey y efímero:
@@ -72,19 +97,18 @@ alguien que no es de la cuenta: `cdn-not-my-device`.
 
 | Pieza | Guarda | Pide |
 |---|---|---|
-| `@dotrino/proxy-client` ≥ 0.66.0 | con `cdnStore` (`fileCdnStore` de `@dotrino/proxy-client/cdn-file` en Node; `memoryCdnStore` en memoria) | con `accountMembers`, solo |
+| `@dotrino/proxy-client` ≥ 0.66.0 | con `cdnStore` (`fileCdnStore` de `@dotrino/proxy-client/cdn-file` en Node; `memoryCdnStore` en memoria) lo que manda; ≥ 0.67.0, también lo recibido para la cuenta | con `accountMembers`, solo; ≥ 0.67.0 entiende `item` |
 | `@dotrino/remote-agent` ≥ 0.55.0 (terminal) | sí, en disco | sí |
 | `dotrino-native` ≥ 0.69.0 (Android, iOS) | no | sí, con `SealedSession.accountMembers` |
-| messenger ≥ 0.16.0 (PWA, Android 39, iOS 26) | no | sí |
+| messenger ≥ 0.16.0 (PWA, Android 39, iOS 26) | PWA ≥ 0.17.0: en memoria, mientras está abierta | sí |
 | bóveda (`dotrino-vault`) | **pendiente** | — |
 
 ## Lo que no hace (todavía)
 
-- **Guardar lo que otros mandaron.** Un amigo que escribe desde el navegador no guarda nada: si el
-  teléfono pierde su copia, la terminal no la tiene, porque no la mandó ella. Para eso el aparato
-  persistente tendría que guardar también lo que **recibe** para la cuenta (sobres con envoltura para
-  todos los aparatos, que `@dotrino/identity` ya arma en el navegador) y el que lo baja tendría que
-  aceptar que el remitente no sea el que se lo da. Es la fase siguiente.
+- **Lo recibido en las apps nativas.** Android e iOS piden, pero todavía no guardan ni entienden
+  `item`: lo que una PWA guardó para ellas se les ofrece y no lo pueden tomar.
+- **Lo recibido en la PWA después de cerrarla.** La PWA guarda en memoria: lo que recibió para otro
+  aparato se pierde al cerrar la pestaña.
 - **Lo grande que fue por el buzón.** Se guarda el aviso, pero el archivo del buzón caduca con su
   propio TTL.
 - **Recordar lo recibido entre sesiones.** Al reabrir, lo que llegó en vivo en la sesión anterior y

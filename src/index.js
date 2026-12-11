@@ -12,7 +12,7 @@ export {
 
 export { listTransports, routeOf } from './stats.js'
 export { MAILBOX_TAG } from './mailbox.js'
-export { CDN_TAG, CDN_KEEP_MS, CDN_MAX_HASHES, CDN_MAX_BYTES, memoryCdnStore, wireHash, recipientKey } from './cdn.js'
+export { CDN_TAG, CDN_KEEP_MS, CDN_MAX_HASHES, CDN_MAX_BYTES, CDN_RELAY_MAX_BYTES, memoryCdnStore, wireHash, recipientKey, wrapKeyOf, sealedFor } from './cdn.js'
 export { PART_TAG, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 export { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 export { logStats, formatStats, netReport, splitPeers } from './stats-log.js'

@@ -21,7 +21,18 @@
  *
  * Solo se da a quien era el destinatario: el `from_publickey` de la petición lo pone el proxio
  * (la conexión se identificó firmando), no quien pide.
+ *
+ * LO RECIBIDO, TAMBIÉN (dueño, 2026-12-11: «si abres dos messenger, el uno sí debería ser CDN del
+ * otro»). Un aparato con almacén guarda además lo que LE LLEGA sellado también para otro aparato de
+ * su cuenta: el sobre dice para quién va (`wrap`, una entrada por llave de cifrado), así que se
+ * guarda solo para los aparatos de la cuenta que lo pueden abrir. Al darlo no se manda tal cual,
+ * porque el proxio pondría como remitente al que guarda: va dentro de un `item` que dice quién lo
+ * mandó, y el que lo pide lo entrega a la app con ese remitente. No hay que creerle al que guarda:
+ * el sobre lo selló la llave del remitente, y la app lo comprueba como con cualquier mensaje.
  */
+
+import { unpack } from './binpack.js'
+import { isBinSealed } from './sealing.js'
 
 /** La marca de los mensajes del CDN. Son del transporte: no suben a la app. */
 export const CDN_TAG = '__dotrino_cdn__'
@@ -36,7 +47,14 @@ export const CDN_MAX_HASHES = 500
 export const CDN_MAX_BYTES = 256 * 1024 * 1024
 
 /**
- * @typedef {{ h: string, to: string, app: string | null, ts: number, wire: string | Uint8Array }} CdnItem
+ * Lo más grande que se guarda de lo RECIBIDO: al darlo va en base64 dentro de un `item`, y eso
+ * tiene que caber en lo que lleva el proxio (768 KB).
+ */
+export const CDN_RELAY_MAX_BYTES = 512 * 1024
+
+/**
+ * @typedef {{ h: string, to: string, app: string | null, ts: number, wire: string | Uint8Array, from?: string | null }} CdnItem
+ *   `from`: quién lo mandó, si este aparato lo guarda porque lo RECIBIÓ (no lo mandó él)
  * @typedef {{
  *   put (item: CdnItem): Promise<void>,
  *   list (to: string, app: string | null, now?: number): Promise<Array<{ h: string, ts: number }>>, // app null: de todas las apps
@@ -78,6 +96,42 @@ export function recipientKey (pubkey) {
     if (k && typeof k.x === 'string' && typeof k.y === 'string') return `${k.kty}|${k.crv}|${k.x}|${k.y}`
   } catch (_) { /* no es JWK: la cadena tal cual */ }
   return pubkey
+}
+
+/**
+ * La llave de una envoltura del sobre: SHA-256 del JWK canónico de la llave de cifrado, en hex,
+ * los primeros 16 caracteres. Es el contrato del sobre v2 (`encKeyId` de `@dotrino/identity`,
+ * vault/e2e.js): con esto se indexa `wrap`.
+ * @param {string} encPub
+ * @returns {Promise<string>}
+ */
+export async function wrapKeyOf (encPub) {
+  const jwk = JSON.parse(encPub)
+  const canon = JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y })
+  const d = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(canon)))
+  let out = ''
+  for (let i = 0; i < 8; i++) out += d[i].toString(16).padStart(2, '0')
+  return out
+}
+
+/**
+ * Para qué llaves de cifrado va un sobre (las llaves de su `wrap`), o null si el cable no es un
+ * sobre v2 y no se puede saber.
+ * @param {string | Uint8Array} wire
+ * @returns {Set<string> | null}
+ */
+export function sealedFor (wire) {
+  let env
+  if (typeof wire === 'string') {
+    try { env = JSON.parse(wire) } catch (_) { return null }
+  } else {
+    try { env = unpack(wire) } catch (_) { return null }
+    if (!isBinSealed(env)) return null
+    env = env.k
+  }
+  const wrap = env?.sealed?.v === 2 ? env.sealed.wrap : null
+  if (!wrap || typeof wrap !== 'object') return null
+  return new Set(Object.keys(wrap))
 }
 
 /** @param {string | Uint8Array} wire */

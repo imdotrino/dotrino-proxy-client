@@ -77,7 +77,9 @@ export interface WebSocketProxyClientOptions {
    * EL CDN DE LA CUENTA (docs/cdn-de-la-cuenta.md). Con un almacén, este aparato GUARDA 7 días lo
    * que manda sellado por pubkey y se lo vuelve a dar al destinatario que no lo tenga. Todo aparato
    * Node lo pone (`fileCdnStore` de `@dotrino/proxy-client/cdn-file`). Con `accountMembers`, este
-   * aparato además PIDE a los demás de su cuenta lo que guarden para él, al identificarse.
+   * aparato además PIDE a los demás de su cuenta lo que guarden para él, al identificarse, y GUARDA
+   * lo que recibe sellado también para otro aparato de su cuenta (0.67.0): dos apps abiertas son
+   * CDN la una de la otra. En el navegador, `memoryCdnStore()` guarda mientras la página vive.
    */
   cdnStore?: CdnStore
   /** Application-level ping to detect half-open sockets. Default true. */
@@ -615,7 +617,11 @@ export interface LocalAdapter {
 
 // ── El CDN de la cuenta (src/cdn.js, docs/cdn-de-la-cuenta.md) ──
 
-export interface CdnItem { h: string; to: string; app: string | null; ts: number; wire: string | Uint8Array }
+export interface CdnItem {
+  h: string; to: string; app: string | null; ts: number; wire: string | Uint8Array
+  /** Quién lo mandó, cuando este aparato lo guarda porque lo RECIBIÓ (no lo mandó él). */
+  from?: string | null
+}
 export interface CdnStore {
   put(item: CdnItem): Promise<void>
   /** `app` null: de todas las apps. */
@@ -628,6 +634,9 @@ export const CDN_TAG: '__dotrino_cdn__'
 export const CDN_KEEP_MS: number
 export const CDN_MAX_HASHES: number
 export const CDN_MAX_BYTES: number
+export const CDN_RELAY_MAX_BYTES: number
+export function wrapKeyOf(encPub: string): Promise<string>
+export function sealedFor(wire: string | Uint8Array): Set<string> | null
 export function memoryCdnStore(opts?: { keepMs?: number; maxBytes?: number }): CdnStore
 export function wireHash(wire: string | Uint8Array): Promise<string>
 export function recipientKey(pubkey: string): string

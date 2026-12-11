@@ -4,7 +4,7 @@ import { buildEncPubStatement, readEncPubStatement, isEncPub } from './encpub.js
 import { WebRTCManager, RTC_TAG, DEFAULT_ICE_SERVERS, loadNodePeerConnection, resolvePeerConnection, pinTurnToIPv4 } from './webrtc.js'
 import { BluetoothManager } from './ble/manager.js'
 import { LocalManager } from './local/manager.js'
-import { BLE_TAG } from './ble/wire.js'
+import { BLE_TAG, b64u, unb64u } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
 import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
 import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
@@ -12,7 +12,7 @@ import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
-import { CDN_TAG, CDN_MAX_HASHES, wireHash, cdnHashes, recipientKey } from './cdn.js'
+import { CDN_TAG, CDN_MAX_HASHES, CDN_RELAY_MAX_BYTES, wireHash, cdnHashes, recipientKey, wrapKeyOf, sealedFor } from './cdn.js'
 
 /**
  * EL SALUDO: «este token es de esta identidad».
@@ -2206,10 +2206,48 @@ export class WebSocketProxyClient {
 
   /** Las llaves de los demás aparatos de mi cuenta. @returns {Promise<string[]>} */
   async _cdnMembers () {
+    return (await this._cdnMemberList()).map((m) => m.pub)
+  }
+
+  /** Los demás aparatos de mi cuenta, con su llave de cifrado si el acta la trae. */
+  async _cdnMemberList () {
     if (!this._accountMembers) return []
     const members = await this._accountMembers()
     if (!Array.isArray(members)) throw errorWithCode('accountMembers did not return a list', 'cdn-bad-members')
-    return members.map((m) => m?.pub).filter((p) => typeof p === 'string' && !!p && !samePubkey(p, this.myPublickey))
+    /** @type {Array<{ pub: string, encPub: string | null }>} */
+    const out = []
+    for (const m of members) {
+      const pub = m?.pub
+      if (typeof pub !== 'string' || !pub || samePubkey(pub, this.myPublickey)) continue
+      out.push({ pub, encPub: typeof m.encPub === 'string' && m.encPub ? m.encPub : null })
+    }
+    return out
+  }
+
+  /**
+   * LO RECIBIDO, para los demás aparatos de mi cuenta (cdn.js): si el sobre va también para
+   * alguno, se guarda para él, con quién lo mandó. Solo para los que lo pueden abrir (su llave de
+   * cifrado está en el `wrap`); el que no trae llave de cifrado en el acta no se puede comprobar
+   * y no se le guarda nada. Por detrás, como al guardar lo que sale.
+   * @param {unknown} wire @param {string} fromPk
+   */
+  _cdnKeepReceived (wire, fromPk) {
+    const store = this._cdnStore
+    if (!store || (typeof wire !== 'string' && !(wire instanceof Uint8Array))) return
+    const len = typeof wire === 'string' ? utf8Length(wire) : wire.byteLength
+    if (len > CDN_RELAY_MAX_BYTES) return
+    const wrapped = sealedFor(wire)
+    if (!wrapped) return
+    const ts = Date.now()
+    ;(async () => {
+      const members = (await this._cdnMemberList()).filter((m) => m.encPub && !samePubkey(m.pub, fromPk))
+      /** @type {string[]} */
+      const to = []
+      for (const m of members) if (wrapped.has(await wrapKeyOf(/** @type {string} */ (m.encPub)))) to.push(m.pub)
+      if (!to.length) return
+      const h = await wireHash(wire)
+      await Promise.all(to.map((pub) => store.put({ h, to: recipientKey(pub), app: this.app || null, ts, wire, from: fromPk })))
+    })().catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-keep-failed', error: e }))
   }
 
   /**
@@ -2309,8 +2347,42 @@ export class WebSocketProxyClient {
         if (have.length) await this._cdnStore.drop(to, have)
         for (const h of want) {
           const it = await this._cdnStore.get(to, h)
-          if (it) sendBack(it.wire, it.app)
+          if (!it) continue
+          // Lo que mandé yo sale tal cual: el proxio ya dice que soy yo. Lo que recibí va dentro
+          // de un `item` con quién lo mandó, o la app lo tomaría por mío.
+          if (!it.from || samePubkey(it.from, this.myPublickey)) sendBack(it.wire, it.app)
+          else reply(typeof it.wire === 'string'
+            ? { op: 'item', from: it.from, app: it.app, w: it.wire }
+            : { op: 'item', from: it.from, app: it.app, b: b64u(it.wire) }, it.app)
         }
+        return
+      }
+      if (m.op === 'item') {
+        // Lo que otro aparato de MI cuenta recibió para mí. El remitente lo dice él, pero no hace
+        // falta creerle: el sobre lo selló la llave del remitente, y la app lo comprueba.
+        const mine = await this._cdnMembers()
+        if (!mine.some((p) => samePubkey(p, fromPk))) return fail('cdn-not-my-device')
+        if (typeof m.from !== 'string' || !m.from) return fail('cdn-bad-item')
+        /** @type {string | Uint8Array} */
+        let wire
+        if (typeof m.w === 'string') wire = m.w
+        else if (typeof m.b === 'string') {
+          try { wire = unb64u(m.b) } catch (_) { return fail('cdn-bad-item') }
+        } else return fail('cdn-bad-item')
+        const h = await wireHash(wire)
+        await this._cdnSeenQ
+        if (this._cdnSeen.has(h)) return
+        this._cdnSeen.add(h)
+        if (this._cdnSeen.size > CDN_SEEN_MAX) this._cdnSeen.delete(/** @type {string} */ (this._cdnSeen.values().next().value))
+        let parsed = null
+        if (typeof wire === 'string') {
+          try { parsed = JSON.parse(wire) } catch (_) { return fail('cdn-bad-item') }
+        }
+        this._deliver(/** @type {any} */ (null), parsed ?? wire, {
+          raw: wire, timestamp: Date.now(), via: 'cdn',
+          fromPubkey: m.from, cdnFrom: fromPk,
+          queued: true, queuedAt: null
+        })
         return
       }
       fail('cdn-unknown-op')
@@ -3170,7 +3242,10 @@ export class WebSocketProxyClient {
           this._onCdn(from, from_publickey, parsed)
           break
         }
-        if (this._accountMembers) this._cdnNoteSeen(message, from_publickey)
+        if (this._accountMembers) {
+          this._cdnNoteSeen(message, from_publickey)
+          if (typeof from_publickey === 'string' && from_publickey) this._cdnKeepReceived(message, from_publickey)
+        }
         this._deliver(from, parsed ?? message, {
           raw: message, timestamp, via: 'proxy',
           fromPubkey: from_publickey || null,
