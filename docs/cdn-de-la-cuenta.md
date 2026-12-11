@@ -99,16 +99,19 @@ alguien que no es de la cuenta: `cdn-not-my-device`.
 |---|---|---|
 | `@dotrino/proxy-client` ≥ 0.66.0 | con `cdnStore` (`fileCdnStore` de `@dotrino/proxy-client/cdn-file` en Node; `memoryCdnStore` en memoria) lo que manda; ≥ 0.67.0, también lo recibido para la cuenta | con `accountMembers`, solo; ≥ 0.67.0 entiende `item` |
 | `@dotrino/remote-agent` ≥ 0.55.0 (terminal) | sí, en disco | sí |
-| `dotrino-native` ≥ 0.69.0 (Android, iOS) | no | sí, con `SealedSession.accountMembers` |
-| messenger ≥ 0.16.0 (PWA, Android 39, iOS 26) | PWA ≥ 0.17.0: en memoria, mientras está abierta | sí |
+| `dotrino-native` ≥ 0.69.0 (Android, iOS) | ≥ 0.70.0: lo recibido para la cuenta, en memoria (`Cdn.Store`) | sí, con `SealedSession.accountMembers`; ≥ 0.70.0 entiende `item` |
+| messenger ≥ 0.16.0 (PWA, Android 39, iOS 26) | ≥ 0.17.0 (PWA, Android 40, iOS 27): en memoria, mientras está abierta | sí |
 | bóveda (`dotrino-vault`) | **pendiente** | — |
 
 ## Lo que no hace (todavía)
 
-- **Lo recibido en las apps nativas.** Android e iOS piden, pero todavía no guardan ni entienden
-  `item`: lo que una PWA guardó para ellas se les ofrece y no lo pueden tomar.
-- **Lo recibido en la PWA después de cerrarla.** La PWA guarda en memoria: lo que recibió para otro
-  aparato se pierde al cerrar la pestaña.
+- **Lo que mandan las apps nativas.** Android e iOS guardan lo que reciben para la cuenta, no lo que
+  mandan ellas.
+- **Lo recibido después de cerrar la app.** La PWA y las nativas guardan en memoria: lo que
+  recibieron para otro aparato se pierde al cerrarlas.
+- **Una copia de más.** Un amigo manda un sobre por aparato, cada uno envuelto para todos. Si los dos
+  aparatos estaban abiertos, el que pide recibe además la copia del otro, con otra huella; la app la
+  descarta por su id.
 - **Lo grande que fue por el buzón.** Se guarda el aviso, pero el archivo del buzón caduca con su
   propio TTL.
 - **Recordar lo recibido entre sesiones.** Al reabrir, lo que llegó en vivo en la sesión anterior y
