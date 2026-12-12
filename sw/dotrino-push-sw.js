@@ -24,7 +24,7 @@ const DEFAULT_URL = '/'
 // app, y un nombre global de más chocaría con los suyos.
 
 ;/** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).addEventListener('push', (event) => {
-  /** @type {{ title?: string, body?: string, tag?: string, url?: string }} */
+  /** @type {{ title?: string, body?: string, tag?: string, url?: string, account?: string }} */
   let payload = {}
   try { payload = event.data ? event.data.json() : {} } catch (_) { payload = {} }
 
@@ -39,9 +39,10 @@ const DEFAULT_URL = '/'
     if (visible) return
     await /** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).registration.showNotification(payload.title || DEFAULT_TITLE, /** @type {NotificationOptions & { renotify?: boolean }} */ ({
       body: payload.body || DEFAULT_BODY,
-      tag: payload.tag || 'cc-ring',
+      tag: payload.tag || (payload.account ? 'cc-ring-' + payload.account : 'cc-ring'),
       renotify: false,
-      data: { url: payload.url || DEFAULT_URL }
+      // De qué cuenta de este navegador es: al tocarlo, la app sabe cuál mirar.
+      data: { url: payload.url || DEFAULT_URL, account: payload.account || null }
     }))
   })())
 })
@@ -49,15 +50,16 @@ const DEFAULT_URL = '/'
 ;/** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).addEventListener('notificationclick', (event) => {
   event.notification.close()
   const url = (event.notification.data && event.notification.data.url) || DEFAULT_URL
+  const account = (event.notification.data && event.notification.data.account) || null
   event.waitUntil((async () => {
     const wins = await /** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).clients.matchAll({ type: 'window', includeUncontrolled: true })
     for (const c of wins) {
       if ('focus' in c) {
-        try { c.postMessage({ type: 'cc-push-click' }) } catch (_) {}
+        try { c.postMessage({ type: 'cc-push-click', account }) } catch (_) {}
         return c.focus()
       }
     }
     const clients = /** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).clients
-    if (clients.openWindow) return clients.openWindow(url)
+    if (clients.openWindow) return clients.openWindow(account ? url + '#account=' + encodeURIComponent(account) : url)
   })())
 })

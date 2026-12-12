@@ -2863,7 +2863,7 @@ export class WebSocketProxyClient {
    * @param {import('./index.js').EnablePushOptions} opts
    * @returns {Promise<PushSubscription>}
    */
-  async enablePush ({ publicKey, sign, vapidPublicKey, registration, swPath, swScope } = /** @type {any} */ ({})) {
+  async enablePush ({ publicKey, sign, account, vapidPublicKey, registration, swPath, swScope } = /** @type {any} */ ({})) {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
       throw new Error('Service Worker is not supported in this environment')
     }
@@ -2896,7 +2896,9 @@ export class WebSocketProxyClient {
       })
     }
     const subJson = typeof sub.toJSON === 'function' ? sub.toJSON() : sub
-    const data = { op: 'push-subscribe', publickey: publicKey, subscription: JSON.stringify(subJson), ts: Date.now(), ...this._appField() }
+    // Con varias cuentas en el navegador, la suscripción es la misma para todas: `account` (el id
+    // local del perfil) vuelve en el timbre, y el aviso abre la que recibió el mensaje.
+    const data = { op: 'push-subscribe', publickey: publicKey, subscription: JSON.stringify(account ? { ...subJson, account } : subJson), ts: Date.now(), ...this._appField() }
     const signature = await normalizeSignature(sign, data)
     await this._request({ type: 'push-subscribe', data, signature }, 'push-subscribed')
     return sub

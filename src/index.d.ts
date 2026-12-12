@@ -198,6 +198,8 @@ export interface EnablePushOptions {
   publicKey: string
   /** Firma del vault (id.signData). */
   sign: SignFn
+  /** El id LOCAL del perfil (`currentProfile().id`): vuelve en el timbre para abrir esa cuenta (proxio ≥ 1.15.0). */
+  account?: string
   /** VAPID pública; si falta se pide al proxy con getPushConfig(). */
   vapidPublicKey?: string
   /** SW ya registrado a reutilizar (PWAs con SW propio). */
