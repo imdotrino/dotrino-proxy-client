@@ -29,6 +29,11 @@ const DEFAULT_URL = '/'
   try { payload = event.data ? event.data.json() : {} } catch (_) { payload = {} }
 
   event.waitUntil((async () => {
+    // QUÉ CUENTA TIENE ALGO ESPERANDO (src/waiting.js): queda apuntado aunque no haya ventana, o el
+    // aviso se descarte, y la app lo enseña en su selector de cuentas.
+    if (payload.account) {
+      try { await (await caches.open('dotrino-waiting')).put('/__dotrino-waiting/' + encodeURIComponent(payload.account), new Response('1')) } catch (e) { console.warn('[dotrino-push] waiting:', e) }
+    }
     const wins = await /** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).clients.matchAll({ type: 'window', includeUncontrolled: true })
     // Avisar a toda ventana abierta para que drene la cola del proxy.
     for (const c of wins) {

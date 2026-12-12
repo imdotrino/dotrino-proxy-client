@@ -642,3 +642,10 @@ export function sealedFor(wire: string | Uint8Array): Set<string> | null
 export function memoryCdnStore(opts?: { keepMs?: number; maxBytes?: number }): CdnStore
 export function wireHash(wire: string | Uint8Array): Promise<string>
 export function recipientKey(pubkey: string): string
+
+/** La caché donde el service worker del timbre apunta las cuentas con algo esperando (0.70.0). */
+export const WAITING_CACHE: string
+/** Los ids locales (el `account` de `enablePush`) de las cuentas de este navegador con algo esperando. */
+export function waitingAccounts (): Promise<string[]>
+/** Apunta o quita una cuenta: la app que la tiene abierta sabe si le queda algo sin leer. */
+export function setAccountWaiting (account: string, waiting: boolean): Promise<void>
