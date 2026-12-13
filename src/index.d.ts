@@ -82,6 +82,13 @@ export interface WebSocketProxyClientOptions {
    * CDN la una de la otra. En el navegador, `memoryCdnStore()` guarda mientras la página vive.
    */
   cdnStore?: CdnStore
+  /**
+   * ¿Ya tienes este mensaje? (0.71.0). Se pregunta ANTES de bajar un archivo del buzón cuyo aviso trae
+   * el id del mensaje: quien manda reintenta hasta que le acusan, y sin esto cada reintento se
+   * bajaba entero. Con `true` no se baja ni llega ningún `incoming` ni `message`: el acuse lo manda la app.
+   * `meta` es el de un mensaje (`fromPubkey`, `senderEncPub`): comprueba quién es como siempre.
+   */
+  hasMessage?: (id: string, from: string, meta: any) => boolean | Promise<boolean>
   /** Application-level ping to detect half-open sockets. Default true. */
   enableHeartbeat?: boolean
   /** Ms between pings. Default 20000. */
@@ -370,7 +377,7 @@ export class WebSocketProxyClient {
   sendSealed (
     toPubkeys: string | string[],
     payload: any,
-    opts?: { peerEncPub?: string; ephemeral?: boolean; quiet?: boolean; app?: string; /** Seal with the pilar's own envelope even when an app `sealing` is plugged in (0.47.0). */ pilar?: boolean }
+    opts?: { peerEncPub?: string; ephemeral?: boolean; quiet?: boolean; app?: string; /** The MESSAGE's id, the same on every resend: who already has it does not download it again (0.71.0). */ id?: string; /** Seal with the pilar's own envelope even when an app `sealing` is plugged in (0.47.0). */ pilar?: boolean }
   ): Promise<void>
   /**
    * Seal and send BY TOKEN (which is what peers in a room use, and the only route that
@@ -384,7 +391,7 @@ export class WebSocketProxyClient {
   sendSealedTo (
     toTokens: string | string[],
     payload: any,
-    opts?: { peerPubkey?: string; peerEncPub?: string; /** Seal with the pilar's own envelope even when an app `sealing` is plugged in (0.47.0). */ pilar?: boolean }
+    opts?: { peerPubkey?: string; peerEncPub?: string; /** As in `sendSealed` (0.71.0). */ id?: string; /** Seal with the pilar's own envelope even when an app `sealing` is plugged in (0.47.0). */ pilar?: boolean }
   ): Promise<void>
   /**
    * Send BY TOKEN something the app already encrypted itself (its own session channel).

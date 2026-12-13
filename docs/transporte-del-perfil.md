@@ -98,7 +98,9 @@ Para cuando no hay canal en vivo (el otro está apagado o detrás de un NAT sin 
    nueva (AES-256-GCM).
 2. Pide `transport.mailbox` a su bóveda y sube eso con el `PUT` firmado.
 3. A cada aparato le manda por el proxio un aviso pequeño, sellado para él:
-   `{ t: '__dotrino_mailbox', get, sha256, size, k, key, iv, expires }`. El aviso entra en la cola
+   `{ t: '__dotrino_mailbox', get, sha256, size, k, key, iv, expires }`. Desde proxy-client 0.71.0
+   puede traer también `id`, el del mensaje (el mismo en cada reintento): quien ya lo tiene no lo baja
+   otra vez (`hasMessage`). El aviso entra en la cola
    offline de 24 h como cualquier mensaje pequeño. El sello dice quién envía; el `sha256`, que lo
    bajado es lo subido; la `key`, cómo abrirlo.
 4. El destinatario baja el `GET`, comprueba el `sha256`, lo descifra y lo entrega a la app como si

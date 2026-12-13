@@ -123,5 +123,8 @@ alguien que no es de la cuenta: `cdn-not-my-device`.
   descarta por su id.
 - **Lo grande que fue por el buzón.** Se guarda el aviso, pero el archivo del buzón caduca con su
   propio TTL.
+- **Bajar otra vez un archivo que ya se tiene, desde la 0.71.0.** El aviso del buzón lleva el `id` del
+  mensaje (`sendSealed(…, { id })`) y quien lo recibe pregunta a la app (`hasMessage`) antes de bajarlo. Un
+  aviso sin `id`, de una versión anterior, se baja y la app lo descarta al final.
 - **Recordar lo recibido entre sesiones.** Al reabrir, lo que llegó en vivo en la sesión anterior y
   todavía no se confirmó se vuelve a mandar una vez; la app lo descarta por su id.

@@ -52,9 +52,9 @@ const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
  * el cliente para cada destinatario).
  * @param {{ mailbox: () => Promise<{ put: string, get: string, expires: number }> }} transport
  * @param {Uint8Array | string} whole  el mensaje medido: bytes empaquetados (`bin`) o su JSON
- * @param {{ fetchImpl?: typeof fetch }} [opts]
+ * @param {{ fetchImpl?: typeof fetch, id?: string }} [opts]  `id`: el del mensaje, el mismo en cada reintento
  */
-export async function postToMailbox (transport, whole, { fetchImpl = globalThis.fetch } = {}) {
+export async function postToMailbox (transport, whole, { fetchImpl = globalThis.fetch, id } = {}) {
   const k = whole instanceof Uint8Array ? 'bin' : 'json'
   const plain = whole instanceof Uint8Array ? whole : enc.encode(whole)
   const box = await transport.mailbox()
@@ -67,11 +67,14 @@ export async function postToMailbox (transport, whole, { fetchImpl = globalThis.
   const bytes = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, /** @type {BufferSource} */ (plain)))
   const res = await fetchImpl(box.put, { method: 'PUT', body: /** @type {BodyInit} */ (/** @type {unknown} */ (bytes)) })
   if (!res.ok) throw errorWithCode(`mailbox: the upload failed (${res.status})`, 'mailbox-upload-failed')
-  return { t: MAILBOX_TAG, get: box.get, sha256: await sha256Hex(bytes), size: bytes.length, k, key: toB64(raw), iv: toB64(iv), expires: box.expires }
+  return { t: MAILBOX_TAG, get: box.get, sha256: await sha256Hex(bytes), size: bytes.length, k, key: toB64(raw), iv: toB64(iv), expires: box.expires, ...(id ? { id } : {}) }
 }
 
 /** @param {any} o */
 export const isMailboxNotice = (o) => !!(o && typeof o === 'object' && o.t === MAILBOX_TAG)
+
+/** El id del mensaje al que apunta un aviso, o null si no lo trae. @param {any} notice @returns {string | null} */
+export const mailboxMessageId = (notice) => typeof notice?.id === 'string' && notice.id && notice.id.length <= 64 ? notice.id : null
 
 /**
  * Baja lo que dice el aviso, lo comprueba y lo descifra: devuelve el mensaje como lo mandó la app.

@@ -6,7 +6,7 @@ import { BluetoothManager } from './ble/manager.js'
 import { LocalManager } from './local/manager.js'
 import { BLE_TAG, b64u, unb64u } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
-import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
+import { postToMailbox, fetchFromMailbox, isMailboxNotice, mailboxMessageId, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
 import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
 import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
@@ -436,6 +436,11 @@ export class WebSocketProxyClient {
     // demás de su cuenta lo que tengan para él.
     /** @type {import('./cdn.js').CdnStore | null} */
     this._cdnStore = options.cdnStore || null
+    // LO QUE YA SE TIENE NO SE BAJA OTRA VEZ (0.71.0): ver `_fetchMailbox`.
+    /** @type {import('./index.js').WebSocketProxyClientOptions['hasMessage'] | null} */
+    this._hasMessage = typeof options.hasMessage === 'function' ? options.hasMessage : null
+    /** Lo que se está bajando del buzón ahora, por `<quién selló>|<id del mensaje>`. @type {Set<string>} */
+    this._fetching = new Set()
     /** Las huellas de lo que llegó en esta sesión: lo que ya se tiene, para contestar a un `offer`. */
     this._cdnSeen = new Set()
     /** @type {Promise<void>} las huellas se calculan en orden; un `offer` espera a las que van antes. */
@@ -877,6 +882,7 @@ export class WebSocketProxyClient {
     }
     if (options.myEncPub) this.myEncPub = options.myEncPub
     if (options.cdnStore) this._cdnStore = options.cdnStore
+    if (typeof options.hasMessage === 'function') this._hasMessage = options.hasMessage
     if (typeof options.encPubResolver === 'function') this.encPubResolver = options.encPubResolver
 
     // Se puede ENCENDER, no apagar. Bajar la exigencia en caliente dejaría que
@@ -1192,10 +1198,12 @@ export class WebSocketProxyClient {
   /**
    * @param {string|string[]} toPubkeys
    * @param {any} payload
-   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [options]
+   * `id`: el id del MENSAJE, el mismo si se manda otra vez. Va en el aviso del buzón para que quien
+   * ya lo tiene no lo vuelva a bajar (`hasMessage`).
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string }} [options]
    * @returns {Promise<void>}
    */
-  async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, ...opts } = {}) {
+  async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, id, ...opts } = {}) {
     const list = Array.isArray(toPubkeys) ? toPubkeys : [toPubkeys]
     await this._openLocal(list)
     // Por pubkey el mensaje puede quedarse ESPERANDO en el proxio, y ahí se deja como mucho
@@ -1223,10 +1231,10 @@ export class WebSocketProxyClient {
       const bad = routes.find((r) => 'error' in r)
       if (bad) throw this._routeError(/** @type {any} */ (bad), m)
       const ok = /** @type {Array<{ pk: string, token: string | null }>} */ (/** @type {unknown} */ (routes))
-      for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar })
+      for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar, id })
       // Los que van por el buzón comparten UNA subida: a cada uno solo le va el aviso.
       const byMailbox = ok.filter((r) => !r.token).map((r) => r.pk)
-      if (byMailbox.length) await this._sendViaMailbox(byMailbox, m, { peerEncPub, pilar, ...opts })
+      if (byMailbox.length) await this._sendViaMailbox(byMailbox, m, { peerEncPub, pilar, id, ...opts })
       return
     }
     // EL CAMINO MÁS DIRECTO TAMBIÉN POR PUBKEY (smoke:messenger-ladder, 2026-12-09). Antes todo
@@ -1248,9 +1256,9 @@ export class WebSocketProxyClient {
       if (t && r.route !== 'proxy') viaDirect.push([pk, t])
       else if (r.upgrade) this._upgradeDirect(this._knownTokensOf(pk))
     }
-    for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar })
+    for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar, id })
     if (viaDirect.length === list.length) return
-    if (viaDirect.length) return this.sendSealed(list.filter((pk) => !viaDirect.some(([d]) => d === pk)), payload, { peerEncPub, pilar, ...opts })
+    if (viaDirect.length) return this.sendSealed(list.filter((pk) => !viaDirect.some(([d]) => d === pk)), payload, { peerEncPub, pilar, id, ...opts })
     // Por pubkey todo va por el proxio: si no admite bytes, se dice antes de mandar nada. Y
     // si alguno de los destinatarios dijo que no los entiende, tampoco.
     const partSize = m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS
@@ -1287,9 +1295,9 @@ export class WebSocketProxyClient {
    *
    * @param {string|string[]} toTokens
    * @param {any} payload
-   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean }} [opts]
+   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean, id?:string }} [opts]  `id`: como en `sendSealed`
    */
-  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false } = {}) {
+  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false, id } = {}) {
     const tokens = Array.isArray(toTokens) ? toTokens : [toTokens]
     if (!peerEncPub) {
       // Si la app no lo dice, lo dice el SALUDO: `helloTo` dejó apuntado de quién es
@@ -1308,7 +1316,7 @@ export class WebSocketProxyClient {
     // mensaje del camino que toca sale en partes. El tamaño de parte lo decide el camino
     // de ahora: el canal directo admite mucho menos por mensaje que el proxio.
     const m = this._measure(payload)
-    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar)
+    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar, id)
     let direct = tokens.length === 1 && !!this._directFor(tokens[0])
     let size = m.bin ? (direct ? DIRECT_PART_BYTES : PROXY_PART_BYTES) : (direct ? DIRECT_PART_CHARS : PROXY_PART_CHARS)
     const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
@@ -1330,7 +1338,7 @@ export class WebSocketProxyClient {
         direct = true
         size = m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS
       } else if (tokens.length === 1 && peerPubkey && typeof this._transport?.mailbox === 'function') {
-        await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar })
+        await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar, id })
         return
       } else {
         throw needsDirectOrConfig(m.len, m.bin)
@@ -1352,13 +1360,13 @@ export class WebSocketProxyClient {
   /**
    * Sellar y mandar a UN token cuyo dueño se conoce, por el camino que decide la escalera
    * (route.decision.js). Lo que la escalera dice es lo que se hace: aquí solo se ejecuta.
-   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar
+   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar @param {string} [id]
    */
-  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar) {
+  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar, id) {
     if (this._local?.available && !this._local.isOpen(token)) await this._openLocal([peerPubkey])
     const r = await this._decideRoute(token, m, 'token', peerPubkey)
     if (r.error !== 'none') throw this._routeError(r, m)
-    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar }); return }
+    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar, id }); return }
     const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
     // Entero: por el canal abierto, o por el proxio subiendo de escalón por debajo.
     if (!r.parts) { this._sendToTokenOrQueue(token, await sealPiece(m.bin ? m.whole : payload), peerPubkey); return }
@@ -2784,16 +2792,16 @@ export class WebSocketProxyClient {
    * vez; a cada destinatario le va por el proxio un aviso sellado para él (URL, llave y hash).
    * @param {string[]} pks
    * @param {Measured} m
-   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string }} [opts]
    */
-  async _sendViaMailbox (pks, m, { peerEncPub, pilar = false, ...opts } = {}) {
+  async _sendViaMailbox (pks, m, { peerEncPub, pilar = false, id, ...opts } = {}) {
     const transport = this._transport
     if (typeof transport?.mailbox !== 'function') throw needsDirectOrConfig(m.len, m.bin)
     // El transporte del perfil existe pero su cajón no tiene buzón (`no-mailbox`, o la bóveda no
     // dio el cajón: `no-transport-permission`): para quien manda es lo mismo que no tener nada
     // configurado, y el contrato de eso es `needs-direct-or-config` (las apps lo esperan para
     // decir «espera un camino directo» en vez de reintentar para siempre). La causa va dentro.
-    const notice = await postToMailbox(/** @type {any} */ (transport), m.whole, { fetchImpl: this._fetch }).catch((/** @type {any} */ e) => {
+    const notice = await postToMailbox(/** @type {any} */ (transport), m.whole, { fetchImpl: this._fetch, id }).catch((/** @type {any} */ e) => {
       if (e?.code !== 'no-mailbox' && e?.code !== 'no-transport-permission') throw e
       throw Object.assign(needsDirectOrConfig(m.len, m.bin), { cause: e })
     })
@@ -2804,9 +2812,31 @@ export class WebSocketProxyClient {
   /**
    * Llegó un aviso del buzón: se baja, se comprueba y se entrega como si hubiera llegado por el
    * canal. El aviso llegó sellado: dice quién envía, y trae el hash y la llave de lo bajado.
+   *
+   * LO QUE YA SE TIENE NO SE BAJA OTRA VEZ (dueño, 2026-12-13: «se puso a cargar un archivo
+   * fantasma que creería era uno que ya descargó»). Quien manda reintenta hasta que le acusan, y
+   * cada reintento es otro aviso a otra subida: al abrir la app se bajaba el mismo video una vez
+   * por reintento, con su «recibiendo…», para tirarlo al final por repetido. El aviso trae el id
+   * del mensaje (`id`): si ya se está bajando, se deja; si la app dice que lo tiene (`hasMessage`,
+   * que además lo acusa), también. Un aviso sin id (de antes de la 0.71.0) se baja como siempre.
    * @param {string} from @param {any} notice @param {MessageMeta} meta
    */
   async _fetchMailbox (from, notice, meta) {
+    const mid = mailboxMessageId(notice)
+    if (!mid) return this._downloadMailbox(from, notice, meta)
+    const key = `${meta.senderEncPub || meta.fromPubkey || from || ''}|${mid}`
+    if (this._fetching.has(key)) return
+    this._fetching.add(key)
+    try {
+      if (await this._hasMessage?.(mid, from, meta)) return
+      await this._downloadMailbox(from, notice, meta)
+    } catch (e) {
+      this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'has-message-failed', error: e })
+    } finally { this._fetching.delete(key) }
+  }
+
+  /** @param {string} from @param {any} notice @param {MessageMeta} meta */
+  async _downloadMailbox (from, notice, meta) {
     // LO QUE BAJA TAMBIÉN SE CUENTA (`incoming`), igual que las partes: sin esto, un archivo que
     // venía por el buzón no enseñaba ningún «recibiendo…» hasta llegar entero. En bloques de
     // 64 KiB (MAILBOX_PROGRESS_BLOCK) y no en bytes; el id sale del hash del aviso.

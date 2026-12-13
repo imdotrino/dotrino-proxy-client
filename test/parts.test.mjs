@@ -336,3 +336,42 @@ test('buzón: un perfil con transporte pero sin buzón dice needs-direct-or-conf
   a.setTransport({ mailbox: async () => { throw Object.assign(new Error('boom'), { code: 'turn-provider-error' }) } })
   await assert.rejects(a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 2), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }), { code: 'turn-provider-error' })
 })
+
+test('reenviado por el buzón con el mismo id: quien ya lo tiene no lo baja otra vez (el «archivo fantasma»)', async () => {
+  const { a, b, keyB, received, errores, deliver } = await par()
+  withMailbox(a, b)
+  const bajadas = []
+  const incoming = []
+  const fetchB = b._fetch
+  b._fetch = async (url, opts) => { bajadas.push(url); return fetchB(url, opts) }
+  b.on('incoming', (_from, p) => incoming.push(p))
+  const had = new Set()
+  const asked = []
+  b.updateConfig({ hasMessage: async (id, from, meta) => { asked.push([id, from, !!meta.sealed]); return had.has(id) } })
+  const m = big(2 * 1024 * 1024)
+  const send = () => a.sendSealedTo('B', m, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub, id: 'mid-1' })
+  await send()
+  // El primer aviso, dos veces a la vez (cola + CDN): una sola bajada.
+  await deliver([a.sent[0], a.sent[0]])
+  assert.equal(received.length, 1)
+  assert.equal(bajadas.length, 1)
+  had.add('mid-1')
+  const before = incoming.length
+  await send()
+  b._handleFrame(JSON.stringify({ type: 'message', from: 'A', from_publickey: 'PK-A', message: a.sent[1].message }))
+  await new Promise((r) => setTimeout(r, 300))
+  assert.equal(bajadas.length, 1, 'el reintento no se baja')
+  assert.equal(received.length, 1)
+  assert.equal(incoming.length, before, 'ni enseña «recibiendo…»')
+  assert.deepEqual(asked.at(-1), ['mid-1', 'A', true])
+  assert.deepEqual(errores, [])
+})
+
+test('un aviso del buzón sin id (de antes de la 0.71.0) se baja como siempre, sin preguntar', async () => {
+  const { a, b, keyB, received, deliver } = await par()
+  withMailbox(a, b)
+  b.updateConfig({ hasMessage: () => { throw new Error('no se pregunta') } })
+  await a.sendSealed('PK-B', big(2 * 1024 * 1024), { peerEncPub: keyB.encPub })
+  await deliver(a.sent)
+  assert.equal(received.length, 1)
+})
