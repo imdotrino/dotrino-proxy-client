@@ -73,6 +73,7 @@ jobs:
       - name: Publicar en npm ESE archivo
         if: steps.verify.outputs.skip != '1'
         run: |
+          rm -f .npmrc   # manda @dotrino al espejo: aquí se habla con npmjs
           if npm view "${{ steps.verify.outputs.pkg }}@${{ steps.verify.outputs.version }}" version >/dev/null 2>&1; then
             echo "npm already has it"; exit 0
           fi
