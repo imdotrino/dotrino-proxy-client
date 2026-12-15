@@ -137,6 +137,12 @@ El almacén ve bytes cifrados, tamaño y horas. No ve el contenido ni quién es 
 El destinatario no necesita tener nada configurado: baja del bucket del que envía. Desde
 proxy-client 0.56.0 y dotrino-native 0.58.0; antes se subía un sobre sellado por aparato.
 
+**En partes (proxy-client 0.73.0, dueño 2026-12-15):** hasta 64 MB, un objeto como antes; más,
+un objeto por parte de 64 MB, cada uno con su URL firmada (`transport.mailbox()` una vez por parte)
+y cifrado con la misma llave, un nonce por parte y `i/n` autenticado. El aviso lleva `parts:
+[{ get, sha256, size }]` en vez de `get`/`sha256`. Tope: 2 GB en total (antes 512 MB). Quien
+recibe sigue armando el mensaje entero en memoria: la app lo recibe entero.
+
 **El servidor propio por túnel (remote-agent 0.49.0 a 0.58) se quitó el 2026-12-15**: Cloudflare
 Quick Tunnel y ngrok tienen límites muy bajos (dueño). `TUNNEL_PROVIDER` y `NGROK_AUTHTOKEN` en el
 cajón ya no hacen nada. La dirección del 2026-12-07 («lo grande se pide al que lo envía, por un

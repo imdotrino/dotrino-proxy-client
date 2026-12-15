@@ -118,7 +118,9 @@ hasta una parte (768 KB) sale ya por el mejor camino que haya. Lo que pasa de ah
 2. Si no hay canal directo y el perfil tiene **buzón**, el mensaje se cifra una vez con una llave
    nueva y sube una vez al bucket con una URL firmada; por el proxio, a cada aparato, solo un aviso
    pequeño y sellado (`__dotrino_mailbox`, que puede esperar en la cola) con la URL, el sha256 y la
-   llave. El destinatario lo baja, comprueba tamaño y hash, y lo descifra. Llega con
+   llave. El destinatario lo baja, comprueba tamaño y hash, y lo descifra. Más de 64 MB va en
+   partes de 64 MB (0.73.0): una URL firmada y un cifrado por parte, con el número de parte
+   autenticado; se baja y descifra parte a parte. Tope: 2 GB (`mailbox-too-big`). Llega con
    `meta.viaMailbox: true`. Mientras baja emite `incoming` (0.57.0), como las partes, con
    `got`/`of` en bloques de 64 KiB: la app enseña el mismo «recibiendo… %».
 3. Si no hay buzón, va **por el proxio en partes**: hasta 25 MB en vivo, o hasta 8 MB esperando

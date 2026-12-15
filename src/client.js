@@ -2848,7 +2848,7 @@ export class WebSocketProxyClient {
     // LO QUE BAJA TAMBIÉN SE CUENTA (`incoming`), igual que las partes: sin esto, un archivo que
     // venía por el buzón no enseñaba ningún «recibiendo…» hasta llegar entero. En bloques de
     // 64 KiB (MAILBOX_PROGRESS_BLOCK) y no en bytes; el id sale del hash del aviso.
-    const id = `mb-${String(notice.sha256 || '').slice(0, 16)}`
+    const id = `mb-${String(notice.sha256 || notice.parts?.[0]?.sha256 || '').slice(0, 16)}`
     const blocks = (/** @type {number} */ n) => Math.ceil(n / MAILBOX_PROGRESS_BLOCK)
     const of = blocks(Number(notice.size) || 0) || 1
     let last = -1

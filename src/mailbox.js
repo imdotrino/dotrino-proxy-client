@@ -15,8 +15,23 @@
 import { errorWithCode } from './errors.js'
 
 export const MAILBOX_TAG = '__dotrino_mailbox'
-/** Lo más que se acepta bajar de un buzón (lo mismo que se acepta rearmar en partes). */
-export const MAILBOX_MAX_BYTES = 512 * 1024 * 1024
+/**
+ * Lo más que se acepta bajar de un buzón, sumando sus partes (dueño, 2026-12-15: pasar de 512 MB).
+ * Quien recibe arma el mensaje entero en memoria (la app lo recibe entero): el tope lo protege de
+ * un aviso con un tamaño que no puede caber.
+ */
+export const MAILBOX_MAX_BYTES = 2 * 1024 * 1024 * 1024
+/**
+ * LO GRANDE VA EN PARTES (2026-12-15). Hasta esto de claro, un solo objeto, como siempre. Más,
+ * objetos de este tamaño, cada uno con su URL firmada y cifrado por su cuenta: así ni quien sube
+ * ni quien baja tiene el cifrado entero en memoria a la vez que el claro, y no hace falta la
+ * subida multiparte de S3 (que pediría a la bóveda firmar tres operaciones más).
+ */
+export const MAILBOX_PART_BYTES = 64 * 1024 * 1024
+/** Lo más que se acepta de un objeto suelto (los avisos de antes eran de uno, hasta 512 MB). */
+const MAILBOX_SINGLE_MAX_BYTES = 512 * 1024 * 1024 + 16
+/** Tope de partes de un aviso (2 GB en partes de 64 MB, con margen). */
+const MAILBOX_MAX_PARTS = 64
 /**
  * El progreso de la bajada se cuenta en bloques de 64 KiB, no en bytes: así `got * 100` no
  * desborda un Int de 32 bits en Kotlin/Swift con 512 MB, y la app lo pinta igual que las partes.
@@ -50,7 +65,7 @@ const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
 
 /**
  * Cifra el mensaje con una llave nueva, lo sube una vez y devuelve el aviso (sin sellar: lo sella
- * el cliente para cada destinatario).
+ * el cliente para cada destinatario). Más de `MAILBOX_PART_BYTES`, en partes (ver arriba).
  * @param {{ mailbox: () => Promise<{ put: string, get: string, expires: number }> }} transport
  * @param {Uint8Array | string} whole  el mensaje medido: bytes empaquetados (`bin`) o su JSON
  * @param {{ fetchImpl?: typeof fetch, id?: string }} [opts]  `id`: el del mensaje, el mismo en cada reintento
@@ -58,6 +73,7 @@ const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
 export async function postToMailbox (transport, whole, { fetchImpl = globalThis.fetch, id } = {}) {
   const k = whole instanceof Uint8Array ? 'bin' : 'json'
   const plain = whole instanceof Uint8Array ? whole : enc.encode(whole)
+  if (plain.length > MAILBOX_PART_BYTES) return postParts(transport, plain, k, { fetchImpl, id })
   const box = await transport.mailbox()
   if (!box || typeof box.put !== 'string' || typeof box.get !== 'string') {
     throw errorWithCode('mailbox: the transport gave no upload URL', 'mailbox-bad-urls')
@@ -69,6 +85,54 @@ export async function postToMailbox (transport, whole, { fetchImpl = globalThis.
   const res = await fetchImpl(box.put, { method: 'PUT', body: /** @type {BodyInit} */ (/** @type {unknown} */ (bytes)) })
   if (!res.ok) throw errorWithCode(`mailbox: the upload failed (${res.status})`, 'mailbox-upload-failed')
   return { t: MAILBOX_TAG, get: box.get, sha256: await sha256Hex(bytes), size: bytes.length, k, key: toB64(raw), iv: toB64(iv), expires: box.expires, ...(id ? { id } : {}) }
+}
+
+/**
+ * El nonce de la parte `i`: el `iv` del aviso con sus 4 últimos bytes sumados a `i`. Cada parte
+ * lleva además `i/n` como dato autenticado: una parte cambiada de sitio, o un aviso al que le
+ * quitan la última, no abre.
+ * @param {Uint8Array} iv @param {number} i
+ */
+function partNonce (iv, i) {
+  const out = new Uint8Array(iv)
+  const v = new DataView(out.buffer)
+  v.setUint32(8, (v.getUint32(8) + i) >>> 0)
+  return out
+}
+/** @param {number} i @param {number} n */
+const partAad = (i, n) => enc.encode(`${MAILBOX_TAG}:${i}/${n}`)
+
+/**
+ * Lo grande, en partes: una URL firmada por parte, cada una cifrada por su cuenta con la misma llave.
+ * @param {{ mailbox: () => Promise<{ put: string, get: string, expires: number }> }} transport
+ * @param {Uint8Array} plain @param {'bin' | 'json'} k
+ * @param {{ fetchImpl: typeof fetch, id?: string }} opts
+ */
+async function postParts (transport, plain, k, { fetchImpl, id }) {
+  const n = Math.ceil(plain.length / MAILBOX_PART_BYTES)
+  if (n > MAILBOX_MAX_PARTS || plain.length + 16 * n > MAILBOX_MAX_BYTES) {
+    throw errorWithCode(`mailbox: ${plain.length} bytes is more than the mailbox takes (${MAILBOX_MAX_BYTES})`, 'mailbox-too-big')
+  }
+  const raw = globalThis.crypto.getRandomValues(new Uint8Array(32))
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12))
+  const key = await globalThis.crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt'])
+  const parts = []
+  let expires = Infinity
+  let size = 0
+  for (let i = 0; i < n; i++) {
+    const box = await transport.mailbox()
+    if (!box || typeof box.put !== 'string' || typeof box.get !== 'string') {
+      throw errorWithCode('mailbox: the transport gave no upload URL', 'mailbox-bad-urls')
+    }
+    const chunk = plain.subarray(i * MAILBOX_PART_BYTES, (i + 1) * MAILBOX_PART_BYTES)
+    const bytes = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv: partNonce(iv, i), additionalData: partAad(i, n) }, key, /** @type {BufferSource} */ (chunk)))
+    const res = await fetchImpl(box.put, { method: 'PUT', body: /** @type {BodyInit} */ (/** @type {unknown} */ (bytes)) })
+    if (!res.ok) throw errorWithCode(`mailbox: the upload of part ${i + 1} of ${n} failed (${res.status})`, 'mailbox-upload-failed')
+    parts.push({ get: box.get, sha256: await sha256Hex(bytes), size: bytes.length })
+    size += bytes.length
+    expires = Math.min(expires, Number(box.expires) || 0)
+  }
+  return { t: MAILBOX_TAG, parts, size, k, key: toB64(raw), iv: toB64(iv), expires, ...(id ? { id } : {}) }
 }
 
 /** @param {any} o */
@@ -85,16 +149,14 @@ export const mailboxMessageId = (notice) => typeof notice?.id === 'string' && no
  * @param {{ fetchImpl?: typeof fetch, unpack: (b: Uint8Array) => any, onProgress?: (got: number, of: number) => void }} opts
  */
 export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, unpack, onProgress }) {
+  if (notice && 'parts' in notice) return fetchParts(notice, { fetchImpl, unpack, onProgress })
   const { get, sha256, size, k, key, iv } = notice || {}
   let url
   try { url = new URL(get) } catch { url = null }
   if (!url || url.protocol !== 'https:') throw errorWithCode('mailbox: the notice has no https URL', 'mailbox-bad-notice')
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) throw errorWithCode('mailbox: the notice has no sha256', 'mailbox-bad-notice')
-  if (!Number.isInteger(size) || size <= 0 || size > MAILBOX_MAX_BYTES) throw errorWithCode('mailbox: the notice has a bad size', 'mailbox-bad-notice')
-  if (k !== 'bin' && k !== 'json') throw errorWithCode('mailbox: the notice has a bad kind', 'mailbox-bad-notice')
-  let raw, nonce
-  try { raw = fromB64(key); nonce = fromB64(iv) } catch { raw = null; nonce = null }
-  if (!raw || raw.length !== 32 || !nonce || nonce.length !== 12) throw errorWithCode('mailbox: the notice has a bad key', 'mailbox-bad-notice')
+  if (!Number.isInteger(size) || size <= 0 || size > MAILBOX_SINGLE_MAX_BYTES) throw errorWithCode('mailbox: the notice has a bad size', 'mailbox-bad-notice')
+  const { raw, nonce } = noticeKey(k, key, iv)
   const res = await fetchImpl(url.href)
   if (!res.ok) throw errorWithCode(`mailbox: the download failed (${res.status})`, 'mailbox-fetch-failed')
   const bytes = await readBody(res, size, onProgress)
@@ -104,6 +166,60 @@ export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, 
   let plain
   try { plain = new Uint8Array(await globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv: /** @type {BufferSource} */ (nonce) }, ck, /** @type {BufferSource} */ (bytes))) }
   catch { throw errorWithCode('mailbox: the content does not open with the notice key', 'mailbox-bad-content') }
+  return k === 'bin' ? unpack(plain) : JSON.parse(dec.decode(plain))
+}
+
+/**
+ * La llave y el nonce de un aviso, comprobados.
+ * @param {any} k @param {any} key @param {any} iv
+ */
+function noticeKey (k, key, iv) {
+  if (k !== 'bin' && k !== 'json') throw errorWithCode('mailbox: the notice has a bad kind', 'mailbox-bad-notice')
+  let raw, nonce
+  try { raw = fromB64(key); nonce = fromB64(iv) } catch { raw = null; nonce = null }
+  if (!raw || raw.length !== 32 || !nonce || nonce.length !== 12) throw errorWithCode('mailbox: the notice has a bad key', 'mailbox-bad-notice')
+  return { raw, nonce }
+}
+
+/**
+ * Un aviso en partes: se comprueba entero antes de bajar nada, y después se baja, se comprueba y
+ * se descifra parte a parte en el mensaje final. Nada de entregar a medias.
+ * @param {any} notice
+ * @param {{ fetchImpl: typeof fetch, unpack: (b: Uint8Array) => any, onProgress?: (got: number, of: number) => void }} opts
+ */
+async function fetchParts (notice, { fetchImpl, unpack, onProgress }) {
+  const { parts, size, k, key, iv } = notice
+  if (!Array.isArray(parts) || parts.length < 2 || parts.length > MAILBOX_MAX_PARTS) throw errorWithCode('mailbox: the notice has bad parts', 'mailbox-bad-notice')
+  const urls = parts.map((p) => {
+    let url
+    try { url = new URL(p?.get) } catch { url = null }
+    if (!url || url.protocol !== 'https:') throw errorWithCode('mailbox: a part has no https URL', 'mailbox-bad-notice')
+    if (typeof p.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(p.sha256)) throw errorWithCode('mailbox: a part has no sha256', 'mailbox-bad-notice')
+    if (!Number.isInteger(p.size) || p.size <= 16 || p.size > MAILBOX_PART_BYTES + 16) throw errorWithCode('mailbox: a part has a bad size', 'mailbox-bad-notice')
+    return url
+  })
+  const total = parts.reduce((a, p) => a + p.size, 0)
+  if (total !== size || total > MAILBOX_MAX_BYTES) throw errorWithCode('mailbox: the notice has a bad size', 'mailbox-bad-notice')
+  const { raw, nonce } = noticeKey(k, key, iv)
+  const ck = await globalThis.crypto.subtle.importKey('raw', /** @type {BufferSource} */ (raw), 'AES-GCM', false, ['decrypt'])
+  const n = parts.length
+  const plain = new Uint8Array(total - 16 * n)
+  let at = 0
+  let done = 0
+  for (let i = 0; i < n; i++) {
+    const p = parts[i]
+    const res = await fetchImpl(urls[i].href)
+    if (!res.ok) throw errorWithCode(`mailbox: the download of part ${i + 1} of ${n} failed (${res.status})`, 'mailbox-fetch-failed')
+    const bytes = await readBody(res, p.size, onProgress && ((got) => onProgress(done + got, total)))
+    if (bytes.length !== p.size) throw errorWithCode(`mailbox: part ${i + 1} has ${bytes.length} bytes, the notice said ${p.size}`, 'mailbox-bad-content')
+    if (await sha256Hex(bytes) !== p.sha256) throw errorWithCode(`mailbox: the hash of part ${i + 1} does not match`, 'mailbox-bad-content')
+    let chunk
+    try { chunk = new Uint8Array(await globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv: /** @type {BufferSource} */ (partNonce(nonce, i)), additionalData: partAad(i, n) }, ck, /** @type {BufferSource} */ (bytes))) }
+    catch { throw errorWithCode(`mailbox: part ${i + 1} does not open with the notice key`, 'mailbox-bad-content') }
+    plain.set(chunk, at)
+    at += chunk.length
+    done += p.size
+  }
   return k === 'bin' ? unpack(plain) : JSON.parse(dec.decode(plain))
 }
 
