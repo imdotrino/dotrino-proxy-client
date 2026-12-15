@@ -4,15 +4,15 @@ import assert from 'node:assert/strict'
 
 import { WebSocketProxyClient } from '../src/index.js'
 import { setSealingPrimitives, makeEncKeypair } from '../src/sealing.js'
-import { PART_TAG, PROXY_PART_CHARS, QUEUE_MAX_CHARS, DIRECT_PART_CHARS } from '../src/parts.js'
+import { PART_TAG, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_CHARS } from '../src/parts.js'
 import { MAILBOX_TAG } from '../src/mailbox.js'
 import { WebRTCManager } from '../src/webrtc.js'
 
 setSealingPrimitives(await import('@dotrino/identity/content'))
 
-// MENSAJES GRANDES. Por el proxio va como mucho UNA parte, en vivo o en la cola (dueño,
-// 2026-12-06, docs/transporte-del-perfil.md). Lo grande sale en partes por el canal directo, o
-// entero por el buzón del perfil; si no hay ninguno, `needs-direct-or-config`.
+// MENSAJES GRANDES (dueño, 2026-12-15). Lo grande sale en partes por el canal directo; si no hay,
+// entero por el buzón del perfil; si no hay buzón, por el proxio en partes (25 MB en vivo, 8 MB en
+// la cola). Lo que pasa de eso, `needs-direct-or-config`.
 
 async function par () {
   const keyB = await makeEncKeypair()
@@ -108,10 +108,21 @@ test('con canal directo, uno grande sale en partes selladas por el canal y llega
   assert.equal(received[0].meta.parts, a.sent.length)
 })
 
-test('sin canal directo ni buzón, uno de más de una parte falla claro y no sale nada', async () => {
+test('sin canal directo ni buzón, uno de más de una parte va por el proxio en partes y se rearma', async () => {
+  const { a, keyB, received, errores, deliver } = await par()
+  const msg = big(PROXY_PART_CHARS * 2 + 10)
+  await a.sendSealedTo('B', msg, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
+  assert.equal(a.sent.length, 3, 'tres partes por el proxio')
+  assert.ok(a.sent.every((f) => !f.direct))
+  await deliver(a.sent)
+  assert.deepEqual(errores, [])
+  assert.equal(received[0].payload.image.data, msg.image.data)
+})
+
+test('sin canal directo ni buzón, más de 25 MB falla claro y no sale nada', async () => {
   const { a, keyB } = await par()
   await assert.rejects(
-    a.sendSealedTo('B', big(PROXY_PART_CHARS + 1), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
+    a.sendSealedTo('B', big(RELAY_MAX_CHARS + 1), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
     (e) => e.code === 'needs-direct-or-config' && /same network \(direct WebRTC\)/.test(e.message))
   assert.equal(a.sent.length, 0, 'nada por el proxio')
 })
@@ -265,11 +276,19 @@ test('por pubkey, el que no está conectado lo recibe por el buzón', async () =
   assert.equal(received[0].payload.image.data, msg.image.data)
 })
 
-test('si el canal directo se cae a mitad, se para (direct-lost): no sigue por el proxio', async () => {
+test('si el canal directo se cae a mitad y cabe por el proxio (≤ 25 MB), sigue por el proxio', async () => {
+  const { a, keyB } = await par()
+  withDirect(a, { failAfter: 2 })
+  await a.sendSealedTo('B', big(PROXY_PART_CHARS * 2), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
+  assert.equal(a.sent.filter((f) => f.direct).length, 2)
+  assert.ok(a.sent.some((f) => !f.direct), 'el resto por el proxio')
+})
+
+test('si el canal directo se cae a mitad de más de 25 MB, se para (direct-lost)', async () => {
   const { a, keyB } = await par()
   withDirect(a, { failAfter: 2 })
   await assert.rejects(
-    a.sendSealedTo('B', big(QUEUE_MAX_CHARS + 100), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
+    a.sendSealedTo('B', big(RELAY_MAX_CHARS + 100), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
     (e) => e.code === 'direct-lost')
   assert.ok(a.sent.every((f) => f.direct), 'nada por el proxio')
 })
@@ -374,4 +393,24 @@ test('un aviso del buzón sin id (de antes de la 0.71.0) se baja como siempre, s
   await a.sendSealed('PK-B', big(2 * 1024 * 1024), { peerEncPub: keyB.encPub })
   await deliver(a.sent)
   assert.equal(received.length, 1)
+})
+
+test('por pubkey, sin buzón y desconectado: hasta 8 MB espera en la cola del proxio, en partes', async () => {
+  const { a, keyB, received, deliver } = await par()
+  quickLocate(a)
+  const msg = big(PROXY_PART_CHARS * 2 + 10)
+  await a.sendSealed(['PK-B'], msg, { peerEncPub: keyB.encPub })
+  const queued = a.sent.filter((f) => f.to_publickey && !f.ephemeral)
+  assert.equal(queued.length, 3, 'tres partes a la cola')
+  await deliver(queued)
+  assert.equal(received[0].payload.image.data, msg.image.data)
+})
+
+test('por pubkey, sin buzón y desconectado: más de 8 MB no se deja en la cola', async () => {
+  const { a, keyB } = await par()
+  quickLocate(a)
+  await assert.rejects(
+    a.sendSealed(['PK-B'], big(QUEUE_MAX_CHARS + 100), { peerEncPub: keyB.encPub }),
+    (e) => e.code === 'needs-direct-or-config')
+  assert.equal(a.sent.filter((f) => f.to_publickey && !f.ephemeral).length, 0)
 })

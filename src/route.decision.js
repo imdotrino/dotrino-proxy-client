@@ -8,9 +8,13 @@
 // dónde el código no los tiene en cuenta.
 //
 // Sin dependencias (ni de @dotrino/decisions): es un objeto con la forma que esa librería lee.
-import { DIRECT_PART_CHARS, DIRECT_PART_BYTES, PROXY_PART_CHARS, PROXY_PART_BYTES } from './parts.js'
+import { DIRECT_PART_CHARS, DIRECT_PART_BYTES, PROXY_PART_CHARS, PROXY_PART_BYTES, QUEUE_MAX_CHARS, QUEUE_MAX_BYTES, RELAY_MAX_CHARS, RELAY_MAX_BYTES } from './parts.js'
 
-/** @typedef {'direct-part' | 'proxy-part' | 'bigger'} SizeClass */
+/**
+ * `direct-part` ≤ 48 KB, `proxy-part` ≤ 768 KB (un mensaje del proxio), `queue` ≤ 8 MB (cabe esperando
+ * en la cola del proxio, en partes), `live` ≤ 25 MB (cabe por el proxio en vivo, en partes), `bigger`.
+ * @typedef {'direct-part' | 'proxy-part' | 'queue' | 'live' | 'bigger'} SizeClass
+ */
 /** @typedef {'socket' | 'rtc-direct' | 'bluetooth' | 'rtc-turn' | 'none'} Channel */
 /**
  * @typedef {object} RouteSituation
@@ -71,6 +75,8 @@ function pickChannel (s) {
 export function sizeClass (m) {
   if (m.len <= (m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS)) return 'direct-part'
   if (m.len <= (m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS)) return 'proxy-part'
+  if (m.len <= (m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS)) return 'queue'
+  if (m.len <= (m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS)) return 'live'
   return 'bigger'
 }
 
@@ -85,26 +91,31 @@ export function decideRoute (s) {
   const fail = (error, more = {}) => ({ ...base, ...more, route: /** @type {const} */ ('none'), parts: false, upgrade: false, ifChannelDrops: /** @type {const} */ ('n/a'), error })
   const channel = s.channel
   const open = channel !== 'none'
-  const tooBigForProxy = s.size === 'bigger'
-  // Lo grande por llave SIN canal abierto pregunta primero por el proxio dónde está el destinatario
-  // (locate). Con un canal abierto ya se sabe por dónde va: el proxio no hace falta.
-  if (s.addressing === 'pubkey' && tooBigForProxy && !open && !s.proxyConnected) return fail('NOT_CONNECTED')
+  // Más de una parte del proxio: lo grande. Por llave y SIN canal abierto pregunta primero por el
+  // proxio dónde está el destinatario (locate). Con un canal abierto ya se sabe por dónde va.
+  const big = s.size !== 'direct-part' && s.size !== 'proxy-part'
+  if (s.addressing === 'pubkey' && big && !open && !s.proxyConnected) return fail('NOT_CONNECTED')
+  // Si cabe por el proxio en partes (dueño, 2026-12-15): 25 MB en vivo, 8 MB esperando en la cola.
+  const proxyFits = s.peerOnline ? s.size !== 'bigger' : (s.size !== 'live' && s.size !== 'bigger')
 
   /** @type {RouteOutcome} */
   let out
   if (open) {
     // Con un canal directo abierto sale por él. Lo que pasa de una parte del canal va troceado; si
-    // el canal se cae a mitad, el resto va por el proxio solo si el mensaje entero cabe ahí.
+    // el canal se cae a mitad, el resto va por el proxio solo si el mensaje entero cabe ahí en vivo.
     const parts = s.size !== 'direct-part'
-    out = { ...base, route: channel, parts, ifChannelDrops: parts ? (tooBigForProxy ? 'error' : 'proxy') : 'n/a' }
-  } else if (!tooBigForProxy) {
+    out = { ...base, route: channel, parts, ifChannelDrops: parts ? (s.size === 'bigger' ? 'error' : 'proxy') : 'n/a' }
+  } else if (!big) {
     // Sale YA por el proxio (por llave queda esperando si no está), y se sube de escalón por debajo.
     out = { ...base, route: 'proxy', upgrade: s.rtcAvailable || s.bleAvailable }
   } else {
-    // Lo grande espera un rato al canal directo, si hay con quién y con qué.
+    // Lo grande espera un rato al canal directo, si hay con quién y con qué. Si no se abre, va al
+    // buzón del perfil; si no hay buzón, por el proxio en partes si cabe (25 MB en vivo, 8 MB en
+    // la cola). El túnel (Cloudflare/ngrok) se quitó el 2026-12-15: sus límites eran muy bajos.
     const waits = s.peerOnline
-    if (waits && s.directArrives) out = { ...base, route: 'first-direct', parts: true, waitsDirect: true, ifChannelDrops: 'error' }
+    if (waits && s.directArrives) out = { ...base, route: 'first-direct', parts: true, waitsDirect: true, ifChannelDrops: s.size === 'bigger' ? 'error' : 'proxy' }
     else if (s.mailbox) out = { ...base, route: 'mailbox', waitsDirect: waits }
+    else if (proxyFits) out = { ...base, route: 'proxy', parts: true, waitsDirect: waits, upgrade: !waits && (s.rtcAvailable || s.bleAvailable) }
     else return fail('needs-direct-or-config', { waitsDirect: waits })
   }
   // Lo que va por el proxio (también el aviso del buzón) necesita estar conectado.
@@ -136,7 +147,7 @@ const route = {
   ],
   inputs: {
     addressing: { source: L('quien llama: sendSealedTo (token) o sendSealed (llave)', 'the caller: sendSealedTo (token) or sendSealed (key)'), label: L('Dirigido por', 'Addressed by'), values: ['token', 'pubkey'], valueLabels: { token: 'token', pubkey: L('llave', 'key') } },
-    size: { source: 'client.js: _measure + sizeClass', label: L('Tamaño', 'Size'), values: ['direct-part', 'proxy-part', 'bigger'], valueLabels: { 'direct-part': '≤ 48 KB', 'proxy-part': '≤ 768 KB', bigger: '> 768 KB' } },
+    size: { source: 'client.js: _measure + sizeClass', label: L('Tamaño', 'Size'), values: ['direct-part', 'proxy-part', 'queue', 'live', 'bigger'], valueLabels: { 'direct-part': '≤ 48 KB', 'proxy-part': '≤ 768 KB', queue: '≤ 8 MB', live: '≤ 25 MB', bigger: '> 25 MB' } },
     localAvailable: { source: L('opción `local: true` de quien crea el cliente (Node)', '`local: true` option of whoever creates the client (Node)'), label: L('Socket local encendido aquí', 'Local socket on here'), values: [true, false], valueLabels: yesNo },
     proxyConnected: { source: 'client.js: _proxyOpen', label: L('Conectado al proxio', 'Connected to the proxy'), values: [true, false], valueLabels: yesNo },
     rtcAvailable: { source: L('opción enableWebRTC de quien crea el cliente; en Node, @dotrino/webrtc instalado', 'enableWebRTC option of whoever creates the client; in Node, @dotrino/webrtc installed'), label: L('WebRTC disponible aquí', 'WebRTC available here'), values: [true, false], valueLabels: yesNo },

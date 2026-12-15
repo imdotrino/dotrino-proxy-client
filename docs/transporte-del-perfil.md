@@ -1,7 +1,32 @@
 # El transporte remoto sale del perfil: TURN y buzón en un cajón de la bóveda
 
-> Decidido por el dueño el 2026-12-06. Estado: **fases 1 y 2 hechas** (bóveda, permiso,
-> identity, `proxy-client` y `dotrino-native`); fases 3 a 5 sin hacer. Las fases están al final.
+> Decidido por el dueño el 2026-12-06. Estado: fases 1 a 5 hechas. Las fases están al final.
+>
+> **Cambio del dueño, 2026-12-15 (manda sobre lo de abajo).** *«Lo de los túneles en la escalera
+> de comunicación fue un tremendo error: Cloudflare y ngrok tienen límites muy bajos.»*
+> - **Fuera el túnel** (Cloudflare Quick Tunnel / ngrok, `TUNNEL_PROVIDER`): se quita de
+>   `@dotrino/remote-agent` (`ephemeral.js`) y de la dirección «lo grande se pide al que envía por
+>   un túnel» (§4).
+> - **El proxio vuelve a llevar lo grande, en partes de 768 KB**: hasta **25 MB en vivo** y
+>   **8 MB esperando en la cola** (los topes de antes del 2026-12-06). El proxio sigue rechazando
+>   cada mensaje de más de 768 KB más el sobre (`too-big-for-relay`): eso no cambia, porque cada
+>   parte cabe.
+> - **El TURN del perfil y el buzón S3 del perfil se quedan.** El buzón va antes que el proxio.
+>   El TURN del proxio no vuelve.
+>
+> La escalera desde el 2026-12-15:
+>
+> | | Camino | Lleva |
+> |---|---|---|
+> | 1 | socket local | todo |
+> | 2 | WebRTC directo | todo |
+> | 3 | Bluetooth | todo (lento) |
+> | 4 | WebRTC por el TURN del perfil | todo |
+> | 5 | buzón del perfil (S3, asíncrono) | lo de más de 768 KB sin canal directo |
+> | 6 | el proxio, en partes | 25 MB en vivo, 8 MB en la cola |
+>
+> Lo de más de 768 KB espera hasta 10 s al canal directo; si no abre, buzón; si no hay buzón,
+> proxio en partes; si no cabe, `needs-direct-or-config` (proxy-client 0.72.0).
 
 ## 1. Qué cambia
 
@@ -112,28 +137,22 @@ El almacén ve bytes cifrados, tamaño y horas. No ve el contenido ni quién es 
 El destinatario no necesita tener nada configurado: baja del bucket del que envía. Desde
 proxy-client 0.56.0 y dotrino-native 0.58.0; antes se subía un sobre sellado por aparato.
 
-**El servidor propio (remote-agent 0.49.0):** con `TUNNEL_PROVIDER` (`cloudflare` o `ngrok` +
-`NGROK_AUTHTOKEN`) en el cajón, un agente Node da como buzón un servidor suyo detrás de un túnel en
-vez del bucket. El pilar no cambia: llama a `transport.mailbox()` igual. Diseño y lo que falta (que
-otros aparatos suban a ese servidor): `dotrino-content/docs/DISENO.md` §17.
-
-**Dirección decidida (dueño, 2026-12-07), a medias:** en todas las capas lo grande se PIDE al que
-lo envía. Se manda solo el aviso (qué es, tamaño, hash, llave, y dónde pedirlo), y el que recibe lo
-pide por el mejor camino que tenga: el canal directo, un túnel del que envía (por ejemplo un
-Cloudflare Quick Tunnel, gratis y sin cuenta, delante de un servidor efímero en un agente Node) o
-la URL del buzón. Así el buzón es un sitio más de donde pedir, no un caso aparte. Un navegador o un
-teléfono no puede servir: ahí sigue haciendo falta el buzón.
+**El servidor propio por túnel (remote-agent 0.49.0 a 0.58) se quitó el 2026-12-15**: Cloudflare
+Quick Tunnel y ngrok tienen límites muy bajos (dueño). `TUNNEL_PROVIDER` y `NGROK_AUTHTOKEN` en el
+cajón ya no hacen nada. La dirección del 2026-12-07 («lo grande se pide al que lo envía, por un
+túnel») queda descartada.
 
 ## 5. Sin camino: error claro
 
-Más de 768 KB, sin canal directo ni TURN ni buzón:
+Más de 25 MB (u 8 MB con el otro desconectado), sin canal directo ni TURN ni buzón:
 
 - código `needs-direct-or-config`;
-- mensaje (en): `more than 768 KB does not go through the proxy; it works on the same network
-  (direct WebRTC), over Bluetooth, or with a TURN server or a mailbox set up in your vault`;
+- mensaje (en): `the proxy carries at most 25 MB live and 8 MB waiting for a device that is
+  offline; more than that works on the same network (direct WebRTC), over Bluetooth, or with a
+  TURN server or a mailbox set up in your vault`;
 - las apps lo traducen y **dicen que en la misma red sí funciona** (WebRTC directo).
 
-No hay repliegue al proxio.
+(Del 2026-12-06 al 2026-12-15 el tope del proxio era una parte, 768 KB.)
 
 ## 6. `proxy-client`
 
@@ -209,5 +228,4 @@ No hay repliegue al proxio.
 
 - **Drive como buzón:** sirve entre aparatos de la misma cuenta de Google (`appDataFolder`). Para
   otra persona exige enlace público y ata la transferencia a la cuenta de Google.
-- **Túnel** (`dotrino-tunnel` propio, Cloudflare, ngrok): solo cuando el otro lado es un daemon o
-  una app nativa. Iría como `TUNNEL_URL` por aparato, sin atarse a un proveedor.
+- **Túnel**: descartado el 2026-12-15 (límites de Cloudflare y ngrok muy bajos).

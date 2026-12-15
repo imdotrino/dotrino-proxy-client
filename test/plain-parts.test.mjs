@@ -52,15 +52,17 @@ test('a quien dijo parts, uno grande va en partes por el canal directo, y lo de 
   assert.deepEqual(got[n], { type: 'patch', n: 1 })
 })
 
-test('sin canal directo, uno grande no sale por el proxio: se dice needs-direct-or-config', async () => {
+test('sin canal directo, uno grande va por el proxio en partes (hasta 25 MB)', async () => {
   const c = client()
   const errores = []
   c.on('error', (e) => errores.push(e))
   greet(c, ['parts'])
   c.send('OTRO', big())
   await settle()
-  assert.equal(toOtro(c).length, 0)
-  assert.equal(errores[0]?.code, 'needs-direct-or-config')
+  const got = toOtro(c)
+  assert.ok(got.length > 1, 'en partes')
+  assert.ok(got.every((m) => m.__dotrino_part))
+  assert.deepEqual(errores, [])
 })
 
 test('sendToOrQueue también trocea a quien dijo parts', async () => {

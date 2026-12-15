@@ -1206,19 +1206,14 @@ export class WebSocketProxyClient {
   async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, id, ...opts } = {}) {
     const list = Array.isArray(toPubkeys) ? toPubkeys : [toPubkeys]
     await this._openLocal(list)
-    // Por pubkey el mensaje puede quedarse ESPERANDO en el proxio, y ahí se deja como mucho
-    // 8 MB de archivo (parts.js). Lo que pasa de eso NO PUEDE ESPERAR: va por el token de cada
-    // destinatario conectado (en vivo, 25 MB por el proxio, sin tope por canal directo), que
-    // se averigua saludándolo (`locate`). Si alguno no está conectado no sale a ninguno —se
-    // resuelven todos antes de mandar nada— y se dice con `too-big-for-queue` (dueño,
-    // 2026-12-05: la terminal no podía mandarle al teléfono más de 8 MB estando los dos en línea).
+    // LO QUE PASA DE UNA PARTE DEL PROXIO (768 KB) se decide destinatario a destinatario con la
+    // escalera (route.decision.js, dueño 2026-12-15): canal directo con quien esté conectado (se
+    // averigua saludándolo, `locate`, y se espera un rato a que abra), si no el buzón del perfil, y
+    // si no el proxio en partes: en vivo hasta 25 MB por su token, o esperando en la cola hasta
+    // 8 MB por su llave. Se resuelve el camino de TODOS antes de mandar nada: mandar a unos y
+    // fallar con otros deja a la app sin saber quién lo tiene.
     const m = this._measure(payload)
-    const queueMax = m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS
-    if (m.len > queueMax) {
-      // LO GRANDE NO VA POR EL PROXIO (parts.js, dueño 2026-12-06): por canal directo con quien
-      // esté conectado, o por el buzón del perfil. Se resuelve el camino de TODOS antes de mandar
-      // nada: mandar a unos y fallar con otros deja a la app sin saber quién lo tiene.
-      // El camino lo decide la escalera (route.decision.js), no este código.
+    if (m.len > (m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS)) {
       const routes = await Promise.all(list.map(async (pk) => {
         const here = this._directTokenFor(pk, opts.app)
         const pre = decideRoute(this._routeFacts(here, m, 'pubkey', pk))
@@ -1226,15 +1221,19 @@ export class WebSocketProxyClient {
         const token = here || await this.locate(pk, { app: opts.app })
         const r = await this._decideRoute(token, m, 'pubkey', pk)
         if (r.error !== 'none') return r
-        return { pk, token: r.route === 'mailbox' ? null : token }
+        return { pk, token: r.route === 'mailbox' ? null : token, route: r.route }
       }))
       const bad = routes.find((r) => 'error' in r)
       if (bad) throw this._routeError(/** @type {any} */ (bad), m)
-      const ok = /** @type {Array<{ pk: string, token: string | null }>} */ (/** @type {unknown} */ (routes))
-      for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar, id })
+      const ok = /** @type {Array<{ pk: string, token: string | null, route: string }>} */ (/** @type {unknown} */ (routes))
+      // Por su token (canal directo o el proxio en vivo); ya se esperó al directo: no se espera otra vez.
+      for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar, id, waited: true })
       // Los que van por el buzón comparten UNA subida: a cada uno solo le va el aviso.
-      const byMailbox = ok.filter((r) => !r.token).map((r) => r.pk)
+      const byMailbox = ok.filter((r) => r.route === 'mailbox').map((r) => r.pk)
       if (byMailbox.length) await this._sendViaMailbox(byMailbox, m, { peerEncPub, pilar, id, ...opts })
+      // Los desconectados, a la cola del proxio por su llave, en partes.
+      const queued = ok.filter((r) => !r.token && r.route === 'proxy').map((r) => r.pk)
+      if (queued.length) await this._sendSealedByPubkey(queued, payload, m, { peerEncPub, pilar, ...opts })
       return
     }
     // EL CAMINO MÁS DIRECTO TAMBIÉN POR PUBKEY (smoke:messenger-ladder, 2026-12-09). Antes todo
@@ -1259,8 +1258,15 @@ export class WebSocketProxyClient {
     for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar, id })
     if (viaDirect.length === list.length) return
     if (viaDirect.length) return this.sendSealed(list.filter((pk) => !viaDirect.some(([d]) => d === pk)), payload, { peerEncPub, pilar, id, ...opts })
-    // Por pubkey todo va por el proxio: si no admite bytes, se dice antes de mandar nada. Y
-    // si alguno de los destinatarios dijo que no los entiende, tampoco.
+    await this._sendSealedByPubkey(list, payload, m, { peerEncPub, pilar, ...opts })
+  }
+
+  /**
+   * Por el proxio, por llave (en vivo si está conectado, si no a la cola), en partes si hace falta.
+   * @param {string[]} list @param {any} payload @param {Measured} m
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
+   */
+  async _sendSealedByPubkey (list, payload, m, { peerEncPub, pilar = false, ...opts } = {}) {
     const partSize = m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS
     const pieces = m.len <= partSize ? [m.bin ? m.whole : payload]
       : m.bin ? splitBinParts(m.whole, partSize) : splitParts(m.whole, partSize)
@@ -1295,9 +1301,9 @@ export class WebSocketProxyClient {
    *
    * @param {string|string[]} toTokens
    * @param {any} payload
-   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean, id?:string }} [opts]  `id`: como en `sendSealed`
+   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean, id?:string, waited?:boolean }} [opts]  `id`: como en `sendSealed`; `waited`: interno, ya se esperó al canal directo
    */
-  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false, id } = {}) {
+  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false, id, waited = false } = {}) {
     const tokens = Array.isArray(toTokens) ? toTokens : [toTokens]
     if (!peerEncPub) {
       // Si la app no lo dice, lo dice el SALUDO: `helloTo` dejó apuntado de quién es
@@ -1316,7 +1322,7 @@ export class WebSocketProxyClient {
     // mensaje del camino que toca sale en partes. El tamaño de parte lo decide el camino
     // de ahora: el canal directo admite mucho menos por mensaje que el proxio.
     const m = this._measure(payload)
-    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar, id)
+    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar, id, waited)
     let direct = tokens.length === 1 && !!this._directFor(tokens[0])
     let size = m.bin ? (direct ? DIRECT_PART_BYTES : PROXY_PART_BYTES) : (direct ? DIRECT_PART_CHARS : PROXY_PART_CHARS)
     const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
@@ -1331,7 +1337,7 @@ export class WebSocketProxyClient {
       this.send(tokens, envelope)
       return
     }
-    // Por el proxio va como mucho una parte (parts.js): lo que pasa de ahí espera al canal
+    // Por el proxio en vivo hay tope (parts.js, 25 MB): lo que pasa de ahí espera al canal
     // directo o va al buzón del perfil. Si no hay ninguno, el error claro (§5).
     if (!direct && m.len > relayMax) {
       if (tokens.length === 1 && await this._waitDirect(tokens[0])) {
@@ -1360,21 +1366,23 @@ export class WebSocketProxyClient {
   /**
    * Sellar y mandar a UN token cuyo dueño se conoce, por el camino que decide la escalera
    * (route.decision.js). Lo que la escalera dice es lo que se hace: aquí solo se ejecuta.
-   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar @param {string} [id]
+   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar @param {string} [id] @param {boolean} [waited]
    */
-  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar, id) {
+  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar, id, waited = false) {
     if (this._local?.available && !this._local.isOpen(token)) await this._openLocal([peerPubkey])
-    const r = await this._decideRoute(token, m, 'token', peerPubkey)
+    const r = await this._decideRoute(token, m, 'token', peerPubkey, waited)
     if (r.error !== 'none') throw this._routeError(r, m)
     if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar, id }); return }
     const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
     // Entero: por el canal abierto, o por el proxio subiendo de escalón por debajo.
     if (!r.parts) { this._sendToTokenOrQueue(token, await sealPiece(m.bin ? m.whole : payload), peerPubkey); return }
-    // En partes por el canal directo. Si el token muere a mitad, lo que quede iría a la cola por
-    // pubkey solo si el mensaje entero cabe ahí; si el canal se cae, lo que dice `ifChannelDrops`.
-    const size = m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS
+    // En partes, por el canal directo o por el proxio en vivo. Si el token muere a mitad, lo que
+    // quede iría a la cola por pubkey solo si el mensaje entero cabe ahí; si el canal directo se
+    // cae, lo que dice `ifChannelDrops`.
+    const viaProxy = r.route === 'proxy'
+    const size = viaProxy ? (m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS) : (m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS)
     const queueFallback = m.len <= (m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS)
-    const relayFallback = r.ifChannelDrops === 'proxy'
+    const relayFallback = viaProxy || r.ifChannelDrops === 'proxy'
     for (const piece of (m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size))) {
       await this._sendPiece(token, await sealPiece(piece), peerPubkey, queueFallback, relayFallback)
     }
@@ -1416,12 +1424,12 @@ export class WebSocketProxyClient {
   }
 
   /**
-   * La escalera, con la espera al canal directo cuando ella la pide.
-   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey]
+   * La escalera, con la espera al canal directo cuando ella la pide (`waited`: ya se esperó).
+   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey] @param {boolean} [waited]
    */
-  async _decideRoute (token, m, addressing, pubkey) {
+  async _decideRoute (token, m, addressing, pubkey, waited = false) {
     const r = decideRoute(this._routeFacts(token, m, addressing, pubkey))
-    if (!r.waitsDirect || !token) return r
+    if (!r.waitsDirect || !token || waited) return r
     // Después de esperar, lo que cuenta es lo que hay abierto ahora.
     await this._waitDirect(token)
     return decideRoute(this._routeFacts(token, m, addressing, pubkey))

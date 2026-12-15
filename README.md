@@ -106,11 +106,12 @@ que lo sellado.
 | Camino | Parte | Tope del mensaje entero |
 |---|---|---|
 | por token, canal directo (WebRTC directo, por el TURN del perfil, o Bluetooth) | 40 KB de JSON (libwebrtc rechaza > 64 KiB), esperando a que el búfer del canal baje | **sin tope** |
-| por el proxio, en vivo o esperando en la cola | — | **una parte**: 768 KB de bytes (`PROXY_PART_BYTES`), 512 K caracteres de JSON (`PROXY_PART_CHARS`) |
 | por el **buzón del perfil** (asíncrono) | — | el mensaje entero, sellado, en el bucket del que envía |
+| por el proxio, en vivo (los dos conectados) | 768 KB de bytes (`PROXY_PART_BYTES`), 512 K caracteres de JSON (`PROXY_PART_CHARS`) | **25 MB** (`RELAY_MAX_BYTES`, `RELAY_MAX_CHARS`) |
+| por el proxio, esperando en la cola (el otro desconectado) | lo mismo | **8 MB** (`QUEUE_MAX_BYTES`, `QUEUE_MAX_CHARS`) |
 
-La regla (dueño, 2026-12-06, [`docs/transporte-del-perfil.md`](./docs/transporte-del-perfil.md)):
-**por el proxio va como mucho una parte.** Lo que pasa de ahí:
+La regla (dueño, 2026-12-15, [`docs/transporte-del-perfil.md`](./docs/transporte-del-perfil.md)):
+hasta una parte (768 KB) sale ya por el mejor camino que haya. Lo que pasa de ahí:
 
 1. Si el otro está conectado, se abre el canal directo y se espera hasta 10 s (WebRTC, también por
    el TURN del perfil, y Bluetooth). Lo pequeño nunca espera: solo lo que no tiene otro camino.
@@ -120,12 +121,15 @@ La regla (dueño, 2026-12-06, [`docs/transporte-del-perfil.md`](./docs/transport
    llave. El destinatario lo baja, comprueba tamaño y hash, y lo descifra. Llega con
    `meta.viaMailbox: true`. Mientras baja emite `incoming` (0.57.0), como las partes, con
    `got`/`of` en bloques de 64 KiB: la app enseña el mismo «recibiendo… %».
-3. Si no hay ninguno, falla con `needs-direct-or-config`, y el mensaje dice que en la misma red
+3. Si no hay buzón, va **por el proxio en partes**: hasta 25 MB en vivo, o hasta 8 MB esperando
+   en la cola si el otro está desconectado.
+4. Si no cabe, falla con `needs-direct-or-config`, y el mensaje dice que en la misma red
    (WebRTC directo) sí funciona. Las apps lo traducen.
 
 Por pubkey (`sendSealed`) se resuelve el camino de **todos** los destinatarios antes de mandar
 nada (`locate(pubkey, { app })` busca al aparato conectado): si a uno no se le puede hacer llegar,
-no sale a ninguno. Si el canal directo se cae a mitad de uno grande, se para con `direct-lost`.
+no sale a ninguno. Si el canal directo se cae a mitad de uno grande, el resto sigue por el
+proxio si el mensaje entero cabe en vivo (25 MB); si no, se para con `direct-lost`.
 
 El TURN y el buzón salen del **transporte del perfil** (opción `transport`, o `setTransport()`
 cuando la identidad llega después):

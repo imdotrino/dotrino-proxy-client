@@ -1,7 +1,8 @@
 /**
  * EL BUZÓN DEL PERFIL (docs/transporte-del-perfil.md §4).
  *
- * Para lo que pasa de una parte (768 KB) cuando no hay canal directo con la otra punta. El archivo
+ * Para lo que pasa de una parte (768 KB) cuando no hay canal directo con la otra punta; va antes
+ * que el proxio en partes (dueño, 2026-12-15). El archivo
  * se sube UNA VEZ, aunque vaya a varios aparatos (dueño, 2026-12-07: «solo debería mandar la url
  * del paquete para que lo baje cada device»): se cifra con una llave nueva (AES-256-GCM), se sube
  * a SU bucket con una URL firmada (`identity.vaultTransport('mailbox')`), y a cada aparato le va
@@ -32,7 +33,7 @@ const dec = new TextDecoder()
  */
 export function needsDirectOrConfig (len, bin) {
   return errorWithCode(
-    `${len} ${bin ? 'bytes' : 'chars'}: more than 768 KB does not go through the proxy; it works on the same network (direct WebRTC), over Bluetooth, or with a TURN server or a mailbox set up in your vault`,
+    `${len} ${bin ? 'bytes' : 'chars'}: the proxy carries at most 25 MB live and 8 MB waiting for a device that is offline; more than that works on the same network (direct WebRTC), over Bluetooth, or with a TURN server or a mailbox set up in your vault`,
     'needs-direct-or-config')
 }
 
