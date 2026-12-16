@@ -81,9 +81,11 @@ pierde el nodo, no un aparato de la cuenta.
 - **La cuenta firma «este nodo es mío»** desde cualquier aparato suyo: una atestación en el
   registro (como `verify`). Con ella la señalización sabe que la cuenta colabora (sin limitaciones),
   cualquiera ve de quién es el nodo, y quitar la firma lo desvincula sin tocar el acta.
-- **Identidades de preferencia**: lista local del nodo con los perfiles a los que sirve (o sirve
-  primero): contactos, jugadores. Se edita en la ventana y va firmada por la cuenta, para que
-  nadie la cambie desde fuera.
+- **Identidades de preferencia**: los perfiles que el nodo **desbloquea de los límites** (64 KB, 10
+  crafteos al día), además de la cuenta de su dueño. Sirven para que un nodo cubra a la familia o
+  a los amigos. **Número limitado por nodo: 5** (propuesto, por confirmar). Se editan en la ventana;
+  la lista va firmada por la cuenta del dueño y la señalización solo cuenta las 5 primeras. Un
+  perfil desbloqueado por varios nodos cuenta en cada uno.
 - **El túnel se configura en el nodo**, cifrado en su disco; no sale del cajón `transport`.
 - Como no es del acta, la prueba de colaborar la firma el nodo con su llave, y vale porque la
   cuenta firmó antes que ese nodo es suyo.
