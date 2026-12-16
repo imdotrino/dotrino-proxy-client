@@ -15,24 +15,21 @@ No es un servidor nuevo. Es `dotrino-proxy` (que ya federa y saca su configuraci
 más el papel de **superpar**, empaquetado como ejecutable único (como la bóveda) y con una
 ventana para configurarlo.
 
-## Qué hace, según lo accesible que sea
+## Qué hace: superpar, y túnel si el usuario lo pone
 
-Al arrancar prueba, en este orden, y la ventana dice qué consiguió:
+**Descartado** (dueño, 2026-12-16): que el nodo se haga accesible abriendo el router, por IPv6 o
+IP pública, o con UPnP/NAT-PMP. *«Si yo pudiera hacerlo, no es algo que todo el mundo pudiera
+hacer.»* Caso medido: la red del dueño tiene IPv6 global y el router no deja entrar nada (ni ping
+ni TCP, en ningún puerto probado). El nodo no depende de nada que haya que abrir.
+
+Queda:
 
 | | Cómo | Qué aporta |
 |---|---|---|
-| 1 | **IPv6** sin NAT, o **IP pública** | accesible: es un proxio más de la federación |
-| 2 | **UPnP / NAT-PMP**: abre él mismo un puerto en el router | accesible, igual que 1. No funciona con CGNAT (datos móviles, muchos proveedores) |
-| 3 | **túnel** (Cloudflare o ngrok), del cajón `transport` del perfil | accesible a través del tercero, con sus límites. Le quita carga a Dotrino y se la pasa a otro |
-| 4 | **solo superpar** | no recibe conexiones de fuera, pero sí sirve (abajo) |
+| 1 | **superpar** (siempre) | reenvía entre los aparatos que se apoyan en él (abajo) |
+| 2 | **túnel** (Cloudflare o ngrok), del cajón `transport` del perfil, si el usuario lo pone | además, accesible a través del tercero, con sus límites |
 
-**El caso normal es el 4, no el 1** (dueño, 2026-12-16: *«si yo pudiera hacerlo, no es algo que
-todo el mundo pudiera hacer»*). Abrir el router o tener IPv6 sin filtrar no se le pide a nadie:
-el nodo se diseña para servir como superpar (más túnel, si el usuario lo pone), y ser accesible
-es un extra que detecta solo. Caso medido: la red del dueño tiene IPv6 global, pero el router no
-deja entrar nada (ni ping ni TCP, en ningún puerto probado).
-
-**Superpar (funciona en los cuatro casos).** El nodo mantiene canales WebRTC abiertos con los
+**Superpar.** El nodo mantiene canales WebRTC abiertos con los
 aparatos que se apoyan en él y reenvía entre ellos lo que va sellado. El proxio central solo
 presenta (unos pocos mensajes al abrir cada canal), no lleva el tráfico. Lo abre el nodo hacia
 fuera, así que el NAT casi nunca lo impide. Falla si los dos lados tienen NAT simétrico: ahí hace
@@ -74,6 +71,6 @@ va sellado de extremo a extremo. La ventana lo dice.
 ## Fases
 
 1. Superpar en `@dotrino/proxy-client` (Node, con `@dotrino/webrtc`) y elegir nodo en la escalera.
-2. Binario con la ventana: accesibilidad (IPv6, UPnP, túnel) y estado.
+2. Binario con la ventana: túnel y estado.
 3. Federación abierta y la firma de colaboración.
 4. Límites para quien no colabora.
