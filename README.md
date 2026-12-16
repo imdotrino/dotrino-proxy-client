@@ -140,6 +140,10 @@ hasta una parte (768 KB) sale ya por el mejor camino que haya. Lo que pasa de ah
    - **Nada se queda colgado** (0.76.0, dueño 2026-12-16: *«que se garantice el salto en
      falla»*): una bajada que pasa 30 s sin recibir un byte se corta (`mailbox-stalled`, y se avisa
      como cualquier fallo), y una subida tiene 30 s más 1 s por cada 128 KB.
+   - **El chat sabe qué pasa** (0.77.0, dueño 2026-12-16: *«una burbuja que explique qué pasa con
+     el archivo»*): cada `incoming` dice por dónde viene (`via`: socket, webrtc, bluetooth, tunnel,
+     mailbox, proxy, cdn) y, si falla, por qué (`code`, `status`) y si quien lo mandó lo reenvía
+     por otro camino (`retrying`). Tipo `IncomingProgress`.
    - **El mismo mensaje otra vez sube de escalón**: si la app lo reenvía con el mismo `id` porque
      no le acusaron, a quien ya se le mandó por un almacén se le manda desde el siguiente. Así salta
      aunque quien recibe no conteste el «no pude bajarlo».

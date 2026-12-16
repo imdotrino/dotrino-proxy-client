@@ -339,7 +339,7 @@ export class WebSocketProxyClient {
         const key = `${info.sender}|${info.id}`
         const seen = this._incoming.get(key)
         this._incoming.delete(key)
-        if (seen) this._emit('incoming', seen.from, { id: info.id, got: info.parts - info.missing, of: info.parts, failed: true }, seen.meta)
+        if (seen) this._emit('incoming', seen.from, { id: info.id, got: info.parts - info.missing, of: info.parts, failed: true, via: seen.meta.via || 'proxy', code: 'parts-incomplete', retrying: false }, seen.meta)
         this._emit('error', { type: 'parts_incomplete', code: 'parts-incomplete', id: info.id, parts: info.parts, missing: info.missing })
       }
     })
@@ -2225,20 +2225,20 @@ export class WebSocketProxyClient {
       try { whole = this._parts.add(sender, opened) }
       catch (e) {
         releaseParts()
-        if (this._incoming.delete(key)) this._emit('incoming', from, { id, got: 0, of: opened.__dotrino_part.n, failed: true }, fullMeta)
+        if (this._incoming.delete(key)) this._emit('incoming', from, { id, got: 0, of: opened.__dotrino_part.n, failed: true, via: fullMeta.via || 'proxy', code: codeOf(e) || 'bad-part', retrying: false }, fullMeta)
         this._emit('error', { type: 'bad_part', from, code: codeOf(e) || 'bad-part', error: e })
         return
       }
       const n = opened.__dotrino_part.n
       if (whole !== null) {
         this._incoming.delete(key)
-        this._emit('incoming', from, { id, got: n, of: n, done: true }, fullMeta)
+        this._emit('incoming', from, { id, got: n, of: n, done: true, via: fullMeta.via || 'proxy' }, fullMeta)
         try { this._emit('message', from, whole, { ...fullMeta, parts: n }) } finally { releaseParts() }
         return
       }
       this._incoming.set(key, { from, meta: fullMeta })
       const p = this._parts.progress(sender, id)
-      if (p) this._emit('incoming', from, { id, got: p.got, of: p.of }, fullMeta)
+      if (p) this._emit('incoming', from, { id, got: p.got, of: p.of, via: fullMeta.via || 'proxy' }, fullMeta)
       return
     }
     this._emit('message', from, opened, fullMeta)
@@ -3056,24 +3056,31 @@ export class WebSocketProxyClient {
     const blocks = (/** @type {number} */ n) => Math.ceil(n / MAILBOX_PROGRESS_BLOCK)
     const of = blocks(Number(notice.size) || 0) || 1
     let last = -1
+    // POR DÓNDE VIENE, para que el chat lo diga (dueño, 2026-12-16: «que explique qué pasa con el
+    // archivo, por qué no llega o cómo va llegando»): 'tunnel' o 'mailbox'.
+    const via = notice.via === 'tunnel' ? 'tunnel' : 'mailbox'
     const progress = (/** @type {number} */ got) => {
       const b = Math.min(blocks(got), of)
       if (b === last || b === of) return
       last = b
-      this._emit('incoming', from, { id, got: b, of }, meta)
+      this._emit('incoming', from, { id, got: b, of, via }, meta)
     }
     progress(0)
     let payload
     try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack, onProgress: progress, idleMs: this._mailboxIdleMs }) } catch (e) {
-      this._emit('incoming', from, { id, got: Math.max(last, 0), of, failed: true }, meta)
-      this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'mailbox-failed', error: e })
+      const code = codeOf(e) || 'mailbox-failed'
+      const status = /** @type {any} */ (e)?.status
+      this._emit('error', { type: 'mailbox_failed', from, code, error: e })
       // SE LE DICE A QUIEN LO MANDÓ (dueño, 2026-12-15): lo reenvía por el siguiente escalón. Con
       // eso dicho, este aviso está terminado aunque el fallo fuera pasajero: ya no hace falta que
-      // la cola lo vuelva a dar. Si no se pudo decir, como antes.
-      if (await this._nackMailbox(from, notice, meta, e)) return true
+      // la cola lo vuelva a dar. Si no se pudo decir, como antes. `retrying` le dice al chat cuál
+      // de los dos: «te lo vuelve a mandar por otro camino» o «no llegó».
+      const told = await this._nackMailbox(from, notice, meta, e)
+      this._emit('incoming', from, { id, got: Math.max(last, 0), of, failed: true, via, code, ...(typeof status === 'number' ? { status } : {}), retrying: told }, meta)
+      if (told) return true
       return !mailboxTransient(e)
     }
-    this._emit('incoming', from, { id, got: of, of, done: true }, meta)
+    this._emit('incoming', from, { id, got: of, of, done: true, via }, meta)
     // Lo autentica el aviso, que llegó sellado: el hash y la llave venían dentro.
     this._handOpened(from, payload, { ...meta, viaMailbox: true })
     return true

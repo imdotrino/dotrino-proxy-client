@@ -167,6 +167,8 @@ export type ProxyEvent =
    * Un mensaje grande que llega en partes: `(from, { id, got, of, done?, failed? }, meta)` en cada
    * parte. `done` justo antes de su `message`; `failed` si se quedó a medias o una parte no valía.
    * Lo que llega por el buzón del perfil también (0.57.0): `got`/`of` en bloques de 64 KiB bajados.
+   * Desde 0.77.0 el segundo argumento es un `IncomingProgress`: por dónde viene (`via`) y, si
+   * falló, por qué (`code`, `status`) y si quien lo mandó lo reenvía por otro camino (`retrying`).
    */
   | 'incoming'
   | 'channel_joined'
@@ -184,6 +186,29 @@ export type ProxyEvent =
   | 'turn_unavailable'
   | 'webrtc_close'
   | 'unknown'
+
+/** Cómo va un mensaje grande que está llegando (evento `incoming`). */
+export interface IncomingProgress {
+  id: string
+  got: number
+  of: number
+  /**
+   * Por dónde viene: 'socket' (esta máquina), 'webrtc' (directo o por el TURN del perfil),
+   * 'bluetooth', 'tunnel' (el túnel de quien lo manda), 'mailbox' (el buzón S3 del perfil),
+   * 'proxy' (el proxio, en partes) o 'cdn' (copia de otro aparato de la cuenta).
+   */
+  via: 'socket' | 'webrtc' | 'bluetooth' | 'lan' | 'tunnel' | 'mailbox' | 'proxy' | 'cdn'
+  done?: boolean
+  failed?: boolean
+  /**
+   * Por qué falló: 'mailbox-stalled' (30 s sin un byte), 'mailbox-fetch-failed' (con `status`),
+   * 'mailbox-bad-content', 'mailbox-bad-notice', 'parts-incomplete', 'bad-part'…
+   */
+  code?: string
+  status?: number
+  /** Se le dijo a quien lo mandó y lo reenvía por el escalón siguiente: que el chat siga esperando. */
+  retrying?: boolean
+}
 
 export interface AbuseNotice {
   from: string

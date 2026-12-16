@@ -94,7 +94,8 @@ async function withIdle (ms, what, work) {
 
 /** PUT con plazo. @param {typeof fetch} fetchImpl @param {string} url @param {Uint8Array} bytes @param {number} idleMs @param {string} what */
 const putWithin = (fetchImpl, url, bytes, idleMs, what) =>
-  withIdle(idleMs + Math.ceil(bytes.length / (128 * 1024)) * 1000, what, (_arm, signal) =>
+  // 1 s por cada 128 KB con el plazo de 30 s (se escala con él: las pruebas lo acortan).
+  withIdle(idleMs + Math.ceil(bytes.length / (128 * 1024)) * Math.ceil(idleMs / 30), what, (_arm, signal) =>
     fetchImpl(url, { method: 'PUT', body: /** @type {BodyInit} */ (/** @type {unknown} */ (bytes)), ...(signal ? { signal } : {}) }))
 
 /**

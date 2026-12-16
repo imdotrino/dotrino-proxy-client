@@ -191,3 +191,22 @@ test('la app lo reenvía con el mismo id (sin «no pude bajarlo»): sube de esca
   assert.equal(box.mailbox.size, 1)
   assert.ok(a.sent.length > 1, 'y la tercera, por el proxio en partes')
 })
+
+test('el chat sabe por dónde llega, por qué falló y si se lo vuelven a mandar', async () => {
+  const { a, b, got, deliver } = await par()
+  stores(a, b)
+  b._mailboxIdleMs = 150
+  const seen = []
+  b.on('incoming', (_from, p) => seen.push(p))
+  const realFetch = b._fetch
+  b._fetch = (url, opts = {}) => url.startsWith('https://tunnel.') ? new Promise(() => {}) : realFetch(url, opts)
+  await a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 2), { peerPubkey: 'PK-B', id: 'v1' })
+  await deliver(a, b, 'A', 'PK-A', () => b.sent.length)
+  assert.equal(seen[0].via, 'tunnel', 'empieza diciendo «por el túnel»')
+  const failed = seen.find((p) => p.failed)
+  assert.deepEqual([failed.via, failed.code, failed.retrying], ['tunnel', 'mailbox-stalled', true])
+  await deliver(b, a, 'B', 'PK-B', () => a.sent.length)
+  await deliver(a, b, 'A', 'PK-A', () => got.b.length)
+  assert.equal(seen.at(-1).via, 'mailbox', 'el reenvío llega por el buzón')
+  assert.equal(seen.at(-1).done, true)
+})
