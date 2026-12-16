@@ -400,6 +400,9 @@ test('reenviado por el buzón con el mismo id: quien ya lo tiene no lo baja otra
   assert.equal(bajadas.length, 1)
   had.add('mid-1')
   const before = incoming.length
+  // El mismo aviso otra vez desde otro proceso (el agente se reinició: no recuerda el primero). El
+  // mismo proceso subiría de escalón (tunnel-step.test.mjs).
+  a._bigSent.clear()
   await send()
   b._handleFrame(JSON.stringify({ type: 'message', from: 'A', from_publickey: 'PK-A', message: a.sent[1].message }))
   await new Promise((r) => setTimeout(r, 300))

@@ -6,7 +6,7 @@ import { BluetoothManager } from './ble/manager.js'
 import { LocalManager } from './local/manager.js'
 import { BLE_TAG, b64u, unb64u } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
-import { postToMailbox, fetchFromMailbox, isMailboxNotice, isMailboxNack, mailboxMessageId, mailboxTransient, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK, MAILBOX_NACK_TAG } from './mailbox.js'
+import { postToMailbox, fetchFromMailbox, isMailboxNotice, isMailboxNack, mailboxMessageId, mailboxTransient, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK, MAILBOX_NACK_TAG, MAILBOX_IDLE_MS } from './mailbox.js'
 import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
 import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
@@ -38,8 +38,11 @@ const DIRECT_WAIT_MS = 10000
 const LAN_SKIP_MS = 2 * 60_000
 /** Los almacenes de lo grande, en orden (`_sendViaMailbox`): el túnel del agente y el buzón del perfil. */
 const STORE_STEPS = ['tunnel', 'mailbox']
-/** Códigos de un escalón que no está configurado: se salta sin avisar. */
-const NOT_CONFIGURED = new Set(['no-tunnel', 'no-mailbox', 'no-transport-permission'])
+/**
+ * Códigos de un escalón que no está o no está listo: se salta sin avisar. `tunnel-not-ready`: el
+ * túnel se está abriendo, o espera tras un fallo o un 429 (remote-agent ≥ 0.64.0; lo dice su log).
+ */
+const NOT_CONFIGURED = new Set(['no-tunnel', 'no-mailbox', 'no-transport-permission', 'tunnel-not-ready'])
 /** Lo enviado por un almacén se guarda esto, por si quien recibe no lo baja. */
 const BIG_KEEP_MS = 60 * 60 * 1000
 /** Y entre todo lo guardado, como mucho esto (sale lo más viejo). */
@@ -479,6 +482,8 @@ export class WebSocketProxyClient {
     this._stepSkip = new Map()
     /** Esta instancia: va en el aviso y el «no pude bajarlo» vuelve con ella (la misma llave puede tener varias). */
     this._instanceId = randomId()
+    /** El plazo de las subidas y bajadas del buzón y el túnel (mailbox.js); las pruebas lo acortan. */
+    this._mailboxIdleMs = MAILBOX_IDLE_MS
     /** Las huellas de lo que llegó en esta sesión: lo que ya se tiene, para contestar a un `offer`. */
     this._cdnSeen = new Set()
     /** @type {Promise<void>} las huellas se calculan en orden; un `offer` espera a las que van antes. */
@@ -2875,6 +2880,20 @@ export class WebSocketProxyClient {
     const transport = /** @type {any} */ (this._transport)
     // Sin id no se podría contestar «no pude bajarlo»: se le pone uno.
     const mid = id || randomId()
+    // EL MISMO MENSAJE OTRA VEZ SUBE DE ESCALÓN (dueño, 2026-12-16: «que se garantice el salto en
+    // falla»). Si la app lo reenvía porque no le acusaron (el aparato está conectado y no lo bajó),
+    // a quien ya se le mandó por un almacén se le manda desde el siguiente: así salta aunque quien
+    // recibe no conteste el «no pude bajarlo» (una versión vieja, o que se cayó a mitad).
+    const prev = from === 0 && id ? this._bigSent.get(id) : undefined
+    if (prev) {
+      const again = pks.filter((pk) => [...prev.pks].some((p) => samePubkey(p, pk)))
+      if (again.length) {
+        const rest = pks.filter((pk) => !again.includes(pk))
+        await this._sendViaMailbox(again, payload, m, { peerEncPub, pilar, id, ...opts }, prev.step + 1, known)
+        if (rest.length) await this._sendViaMailbox(rest, payload, m, { peerEncPub, pilar, id, ...opts }, 0, known)
+        return
+      }
+    }
     /** @type {any[]} lo que dijo cada escalón que no sirvió */
     const causes = []
     let rest = [...pks]
@@ -2886,7 +2905,7 @@ export class WebSocketProxyClient {
       if (!use.length) continue
       let notice
       try {
-        notice = await postToMailbox({ mailbox: () => fn.call(transport) }, m.whole, { fetchImpl: this._fetch, id: mid })
+        notice = await postToMailbox({ mailbox: () => fn.call(transport) }, m.whole, { fetchImpl: this._fetch, id: mid, idleMs: this._mailboxIdleMs })
       } catch (e) {
         const code = codeOf(e) || `${step}-failed`
         causes.push(Object.assign(e instanceof Error ? e : new Error(String(e)), { step, code }))
@@ -3045,7 +3064,7 @@ export class WebSocketProxyClient {
     }
     progress(0)
     let payload
-    try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack, onProgress: progress }) } catch (e) {
+    try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack, onProgress: progress, idleMs: this._mailboxIdleMs }) } catch (e) {
       this._emit('incoming', from, { id, got: Math.max(last, 0), of, failed: true }, meta)
       this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'mailbox-failed', error: e })
       // SE LE DICE A QUIEN LO MANDÓ (dueño, 2026-12-15): lo reenvía por el siguiente escalón. Con

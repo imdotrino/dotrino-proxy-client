@@ -137,6 +137,12 @@ hasta una parte (768 KB) sale ya por el mejor camino que haya. Lo que pasa de ah
      `transport_step_failed` con `remote: true`, salta ese escalón con ese destinatario 10 min y se
      lo reenvía desde el siguiente. Para eso guarda lo enviado una hora (1 GB entre todo, sale lo más
      viejo); si ya no lo tiene, `error` con `type: 'send_failed'` y `code: 'mailbox-nack-gone'`.
+   - **Nada se queda colgado** (0.76.0, dueño 2026-12-16: *«que se garantice el salto en
+     falla»*): una bajada que pasa 30 s sin recibir un byte se corta (`mailbox-stalled`, y se avisa
+     como cualquier fallo), y una subida tiene 30 s más 1 s por cada 128 KB.
+   - **El mismo mensaje otra vez sube de escalón**: si la app lo reenvía con el mismo `id` porque
+     no le acusaron, a quien ya se le mandó por un almacén se le manda desde el siguiente. Así salta
+     aunque quien recibe no conteste el «no pude bajarlo».
 3. Si no hay buzón (o fallaron), va **por el proxio en partes**: hasta 25 MB en vivo, o hasta 8 MB
    esperando en la cola si el otro está desconectado.
 4. Si no cabe, falla con `needs-direct-or-config`, y el mensaje dice que en la misma red

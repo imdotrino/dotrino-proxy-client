@@ -58,6 +58,57 @@ export async function sha256Hex (bytes) {
   return Array.from(d, (x) => x.toString(16).padStart(2, '0')).join('')
 }
 
+/**
+ * NADA SE QUEDA COLGADO (dueño, 2026-12-16: «lo importante es que se garantice el salto en falla»).
+ * Un túnel que acepta la conexión y no manda nada, o un bucket que no contesta, dejaba la subida o
+ * la bajada esperando para siempre: ni fallaba ni subía de escalón. Una bajada que pasa esto sin
+ * recibir un byte se corta (`mailbox-stalled`), y una subida tiene este plazo más 1 s por cada
+ * 128 KB. Con el corte, quien envía prueba el siguiente escalón; quien recibe se lo dice al que envió.
+ */
+export const MAILBOX_IDLE_MS = 30_000
+
+/**
+ * Corre `work(arm, signal)` y lo corta si pasan `ms` sin que `arm()` lo vuelva a armar.
+ * @template T
+ * @param {number} ms @param {string} what
+ * @param {(arm: () => void, signal: AbortSignal | undefined) => Promise<T>} work
+ * @returns {Promise<T>}
+ */
+async function withIdle (ms, what, work) {
+  const ac = typeof AbortController === 'function' ? new AbortController() : null
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer
+  /** @type {(e: Error) => void} */
+  let stop = () => {}
+  const stalled = new Promise((_resolve, reject) => { stop = reject })
+  const arm = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      stop(errorWithCode(`mailbox: the ${what} stalled (nothing for ${Math.round(ms / 1000)} s)`, 'mailbox-stalled'))
+      ac?.abort()
+    }, ms)
+  }
+  arm()
+  try { return await Promise.race([work(arm, ac?.signal), /** @type {Promise<never>} */ (stalled)]) } finally { clearTimeout(timer) }
+}
+
+/** PUT con plazo. @param {typeof fetch} fetchImpl @param {string} url @param {Uint8Array} bytes @param {number} idleMs @param {string} what */
+const putWithin = (fetchImpl, url, bytes, idleMs, what) =>
+  withIdle(idleMs + Math.ceil(bytes.length / (128 * 1024)) * 1000, what, (_arm, signal) =>
+    fetchImpl(url, { method: 'PUT', body: /** @type {BodyInit} */ (/** @type {unknown} */ (bytes)), ...(signal ? { signal } : {}) }))
+
+/**
+ * GET con plazo entre trozos: lo bajado, o el error con su `status`.
+ * @param {typeof fetch} fetchImpl @param {string} url @param {number} size @param {((got: number, of: number) => void) | undefined} onProgress @param {number} idleMs @param {string} what
+ */
+const getWithin = (fetchImpl, url, size, onProgress, idleMs, what) =>
+  withIdle(idleMs, what, async (arm, signal) => {
+    const res = await fetchImpl(url, signal ? { signal } : undefined)
+    if (!res.ok) throw Object.assign(errorWithCode(`mailbox: the ${what} failed (${res.status})`, 'mailbox-fetch-failed'), { status: res.status })
+    arm()
+    return readBody(res, size, (got, of) => { arm(); onProgress?.(got, of) })
+  })
+
 /** @param {Uint8Array} b */
 const toB64 = (b) => { let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s) }
 /** @param {string} s */
@@ -68,12 +119,12 @@ const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
  * el cliente para cada destinatario). Más de `MAILBOX_PART_BYTES`, en partes (ver arriba).
  * @param {{ mailbox: () => Promise<{ put: string, get: string, expires: number }> }} transport
  * @param {Uint8Array | string} whole  el mensaje medido: bytes empaquetados (`bin`) o su JSON
- * @param {{ fetchImpl?: typeof fetch, id?: string }} [opts]  `id`: el del mensaje, el mismo en cada reintento
+ * @param {{ fetchImpl?: typeof fetch, id?: string, idleMs?: number }} [opts]  `id`: el del mensaje, el mismo en cada reintento; `idleMs`: el plazo (`MAILBOX_IDLE_MS`)
  */
-export async function postToMailbox (transport, whole, { fetchImpl = globalThis.fetch, id } = {}) {
+export async function postToMailbox (transport, whole, { fetchImpl = globalThis.fetch, id, idleMs = MAILBOX_IDLE_MS } = {}) {
   const k = whole instanceof Uint8Array ? 'bin' : 'json'
   const plain = whole instanceof Uint8Array ? whole : enc.encode(whole)
-  if (plain.length > MAILBOX_PART_BYTES) return postParts(transport, plain, k, { fetchImpl, id })
+  if (plain.length > MAILBOX_PART_BYTES) return postParts(transport, plain, k, { fetchImpl, id, idleMs })
   const box = await transport.mailbox()
   if (!box || typeof box.put !== 'string' || typeof box.get !== 'string') {
     throw errorWithCode('mailbox: the transport gave no upload URL', 'mailbox-bad-urls')
@@ -82,8 +133,8 @@ export async function postToMailbox (transport, whole, { fetchImpl = globalThis.
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12))
   const key = await globalThis.crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt'])
   const bytes = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, /** @type {BufferSource} */ (plain)))
-  const res = await fetchImpl(box.put, { method: 'PUT', body: /** @type {BodyInit} */ (/** @type {unknown} */ (bytes)) })
-  if (!res.ok) throw errorWithCode(`mailbox: the upload failed (${res.status})`, 'mailbox-upload-failed')
+  const res = await putWithin(fetchImpl, box.put, bytes, idleMs, 'upload')
+  if (!res.ok) throw Object.assign(errorWithCode(`mailbox: the upload failed (${res.status})`, 'mailbox-upload-failed'), { status: res.status })
   return { t: MAILBOX_TAG, get: box.get, sha256: await sha256Hex(bytes), size: bytes.length, k, key: toB64(raw), iv: toB64(iv), expires: box.expires, ...(id ? { id } : {}) }
 }
 
@@ -106,9 +157,9 @@ const partAad = (i, n) => enc.encode(`${MAILBOX_TAG}:${i}/${n}`)
  * Lo grande, en partes: una URL firmada por parte, cada una cifrada por su cuenta con la misma llave.
  * @param {{ mailbox: () => Promise<{ put: string, get: string, expires: number }> }} transport
  * @param {Uint8Array} plain @param {'bin' | 'json'} k
- * @param {{ fetchImpl: typeof fetch, id?: string }} opts
+ * @param {{ fetchImpl: typeof fetch, id?: string, idleMs: number }} opts
  */
-async function postParts (transport, plain, k, { fetchImpl, id }) {
+async function postParts (transport, plain, k, { fetchImpl, id, idleMs }) {
   const n = Math.ceil(plain.length / MAILBOX_PART_BYTES)
   if (n > MAILBOX_MAX_PARTS || plain.length + 16 * n > MAILBOX_MAX_BYTES) {
     throw errorWithCode(`mailbox: ${plain.length} bytes is more than the mailbox takes (${MAILBOX_MAX_BYTES})`, 'mailbox-too-big')
@@ -126,8 +177,8 @@ async function postParts (transport, plain, k, { fetchImpl, id }) {
     }
     const chunk = plain.subarray(i * MAILBOX_PART_BYTES, (i + 1) * MAILBOX_PART_BYTES)
     const bytes = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv: partNonce(iv, i), additionalData: partAad(i, n) }, key, /** @type {BufferSource} */ (chunk)))
-    const res = await fetchImpl(box.put, { method: 'PUT', body: /** @type {BodyInit} */ (/** @type {unknown} */ (bytes)) })
-    if (!res.ok) throw errorWithCode(`mailbox: the upload of part ${i + 1} of ${n} failed (${res.status})`, 'mailbox-upload-failed')
+    const res = await putWithin(fetchImpl, box.put, bytes, idleMs, `upload of part ${i + 1} of ${n}`)
+    if (!res.ok) throw Object.assign(errorWithCode(`mailbox: the upload of part ${i + 1} of ${n} failed (${res.status})`, 'mailbox-upload-failed'), { status: res.status })
     parts.push({ get: box.get, sha256: await sha256Hex(bytes), size: bytes.length })
     size += bytes.length
     expires = Math.min(expires, Number(box.expires) || 0)
@@ -169,10 +220,10 @@ export const mailboxMessageId = (notice) => typeof notice?.id === 'string' && no
  * Se para si algo no cuadra (URL, tamaño, hash, llave): nada de entregar a medias.
  * `onProgress(got, of)` va diciendo los bytes bajados (para el «recibiendo…» de la app).
  * @param {any} notice
- * @param {{ fetchImpl?: typeof fetch, unpack: (b: Uint8Array) => any, onProgress?: (got: number, of: number) => void }} opts
+ * @param {{ fetchImpl?: typeof fetch, unpack: (b: Uint8Array) => any, onProgress?: (got: number, of: number) => void, idleMs?: number }} opts
  */
-export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, unpack, onProgress }) {
-  if (notice && 'parts' in notice) return fetchParts(notice, { fetchImpl, unpack, onProgress })
+export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, unpack, onProgress, idleMs = MAILBOX_IDLE_MS }) {
+  if (notice && 'parts' in notice) return fetchParts(notice, { fetchImpl, unpack, onProgress, idleMs })
   const { get, sha256, size, k, key, iv } = notice || {}
   let url
   try { url = new URL(get) } catch { url = null }
@@ -180,9 +231,7 @@ export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, 
   if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) throw errorWithCode('mailbox: the notice has no sha256', 'mailbox-bad-notice')
   if (!Number.isInteger(size) || size <= 0 || size > MAILBOX_SINGLE_MAX_BYTES) throw errorWithCode('mailbox: the notice has a bad size', 'mailbox-bad-notice')
   const { raw, nonce } = noticeKey(k, key, iv)
-  const res = await fetchImpl(url.href)
-  if (!res.ok) throw Object.assign(errorWithCode(`mailbox: the download failed (${res.status})`, 'mailbox-fetch-failed'), { status: res.status })
-  const bytes = await readBody(res, size, onProgress)
+  const bytes = await getWithin(fetchImpl, url.href, size, onProgress, idleMs, 'download')
   if (bytes.length !== size) throw errorWithCode(`mailbox: got ${bytes.length} bytes, the notice said ${size}`, 'mailbox-bad-content')
   if (await sha256Hex(bytes) !== sha256) throw errorWithCode('mailbox: the hash does not match', 'mailbox-bad-content')
   const ck = await globalThis.crypto.subtle.importKey('raw', /** @type {BufferSource} */ (raw), 'AES-GCM', false, ['decrypt'])
@@ -208,9 +257,9 @@ function noticeKey (k, key, iv) {
  * Un aviso en partes: se comprueba entero antes de bajar nada, y después se baja, se comprueba y
  * se descifra parte a parte en el mensaje final. Nada de entregar a medias.
  * @param {any} notice
- * @param {{ fetchImpl: typeof fetch, unpack: (b: Uint8Array) => any, onProgress?: (got: number, of: number) => void }} opts
+ * @param {{ fetchImpl: typeof fetch, unpack: (b: Uint8Array) => any, onProgress?: (got: number, of: number) => void, idleMs: number }} opts
  */
-async function fetchParts (notice, { fetchImpl, unpack, onProgress }) {
+async function fetchParts (notice, { fetchImpl, unpack, onProgress, idleMs }) {
   const { parts, size, k, key, iv } = notice
   if (!Array.isArray(parts) || parts.length < 2 || parts.length > MAILBOX_MAX_PARTS) throw errorWithCode('mailbox: the notice has bad parts', 'mailbox-bad-notice')
   const urls = parts.map((p) => {
@@ -231,9 +280,7 @@ async function fetchParts (notice, { fetchImpl, unpack, onProgress }) {
   let done = 0
   for (let i = 0; i < n; i++) {
     const p = parts[i]
-    const res = await fetchImpl(urls[i].href)
-    if (!res.ok) throw Object.assign(errorWithCode(`mailbox: the download of part ${i + 1} of ${n} failed (${res.status})`, 'mailbox-fetch-failed'), { status: res.status })
-    const bytes = await readBody(res, p.size, onProgress && ((got) => onProgress(done + got, total)))
+    const bytes = await getWithin(fetchImpl, urls[i].href, p.size, onProgress && ((got) => onProgress(done + got, total)), idleMs, `download of part ${i + 1} of ${n}`)
     if (bytes.length !== p.size) throw errorWithCode(`mailbox: part ${i + 1} has ${bytes.length} bytes, the notice said ${p.size}`, 'mailbox-bad-content')
     if (await sha256Hex(bytes) !== p.sha256) throw errorWithCode(`mailbox: the hash of part ${i + 1} does not match`, 'mailbox-bad-content')
     let chunk

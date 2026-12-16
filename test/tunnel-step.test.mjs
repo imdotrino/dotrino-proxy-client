@@ -143,3 +143,51 @@ test('sin túnel ni buzón que sirvan, y que no cabe en el proxio: el error dice
     (e) => e.code === 'needs-direct-or-config' && /tunnel: every tunnel failed/.test(e.message) && /mailbox: bucket said 403/.test(e.message))
   assert.equal(a.sent.length, 0)
 })
+
+test('un túnel que no contesta (colgado) no deja esperando: se corta y sube al buzón', async () => {
+  const { a, b, got, errs, deliver } = await par()
+  const box = stores(a, b)
+  a._mailboxIdleMs = 150
+  b._mailboxIdleMs = 150
+  const realFetch = a._fetch
+  // Subir al túnel se queda colgado para siempre.
+  a._fetch = (url, opts = {}) => url.startsWith('https://tunnel.') && opts.method === 'PUT' ? new Promise(() => {}) : realFetch(url, opts)
+  const msg = big(QUEUE_MAX_CHARS * 2)
+  await a.sendSealedTo('B', msg, { peerPubkey: 'PK-B', id: 'h1' })
+  assert.equal(errs.a[0]?.step, 'tunnel')
+  assert.equal(errs.a[0]?.code, 'mailbox-stalled')
+  assert.equal(box.mailbox.size, 1)
+  await deliver(a, b, 'A', 'PK-A', () => got.b.length)
+  assert.equal(got.b[0].payload.image.data, msg.image.data)
+})
+
+test('una bajada colgada se corta y se le dice a quien lo mandó', async () => {
+  const { a, b, got, errs, deliver } = await par()
+  const box = stores(a, b)
+  b._mailboxIdleMs = 150
+  const realFetch = b._fetch
+  b._fetch = (url, opts = {}) => url.startsWith('https://tunnel.') ? new Promise(() => {}) : realFetch(url, opts)
+  await a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 2), { peerPubkey: 'PK-B', id: 'h2' })
+  await deliver(a, b, 'A', 'PK-A', () => b.sent.length)
+  assert.equal(errs.b[0]?.code, 'mailbox-stalled')
+  await deliver(b, a, 'B', 'PK-B', () => box.mailbox.size && a.sent.length)
+  assert.equal(box.mailbox.size, 1, 'reenviado por el buzón')
+  await deliver(a, b, 'A', 'PK-A', () => got.b.length)
+  assert.equal(got.b.length, 1)
+})
+
+test('la app lo reenvía con el mismo id (sin «no pude bajarlo»): sube de escalón igual', async () => {
+  const { a, b } = await par()
+  const box = stores(a, b)
+  const msg = big(QUEUE_MAX_CHARS * 2)
+  await a.sendSealedTo('B', msg, { peerPubkey: 'PK-B', id: 'r1' })
+  assert.equal(box.tunnel.size, 1)
+  a.sent.length = 0
+  await a.sendSealedTo('B', msg, { peerPubkey: 'PK-B', id: 'r1' })
+  assert.equal(box.tunnel.size, 1, 'no vuelve al túnel')
+  assert.equal(box.mailbox.size, 1, 'va al buzón')
+  a.sent.length = 0
+  await a.sendSealedTo('B', msg, { peerPubkey: 'PK-B', id: 'r1' })
+  assert.equal(box.mailbox.size, 1)
+  assert.ok(a.sent.length > 1, 'y la tercera, por el proxio en partes')
+})
