@@ -135,6 +135,20 @@ async function postParts (transport, plain, k, { fetchImpl, id }) {
   return { t: MAILBOX_TAG, parts, size, k, key: toB64(raw), iv: toB64(iv), expires, ...(id ? { id } : {}) }
 }
 
+/**
+ * ¿Falló por algo que puede pasar solo? Sin red, un corte a mitad o el bucket con un 5xx/429 sí: el
+ * aviso se vuelve a intentar (el de la cola no se acusa). Un aviso malo, un contenido que no cuadra
+ * o un 4xx (la URL caducó, el objeto ya no está) no: reintentarlo daría lo mismo.
+ * @param {unknown} e @returns {boolean}
+ */
+export function mailboxTransient (e) {
+  const code = /** @type {any} */ (e)?.code
+  if (!code) return true
+  if (code !== 'mailbox-fetch-failed') return false
+  const status = /** @type {any} */ (e)?.status
+  return typeof status !== 'number' || status >= 500 || status === 429 || status === 408
+}
+
 /** @param {any} o */
 export const isMailboxNotice = (o) => !!(o && typeof o === 'object' && o.t === MAILBOX_TAG)
 
@@ -158,7 +172,7 @@ export async function fetchFromMailbox (notice, { fetchImpl = globalThis.fetch, 
   if (!Number.isInteger(size) || size <= 0 || size > MAILBOX_SINGLE_MAX_BYTES) throw errorWithCode('mailbox: the notice has a bad size', 'mailbox-bad-notice')
   const { raw, nonce } = noticeKey(k, key, iv)
   const res = await fetchImpl(url.href)
-  if (!res.ok) throw errorWithCode(`mailbox: the download failed (${res.status})`, 'mailbox-fetch-failed')
+  if (!res.ok) throw Object.assign(errorWithCode(`mailbox: the download failed (${res.status})`, 'mailbox-fetch-failed'), { status: res.status })
   const bytes = await readBody(res, size, onProgress)
   if (bytes.length !== size) throw errorWithCode(`mailbox: got ${bytes.length} bytes, the notice said ${size}`, 'mailbox-bad-content')
   if (await sha256Hex(bytes) !== sha256) throw errorWithCode('mailbox: the hash does not match', 'mailbox-bad-content')
@@ -209,7 +223,7 @@ async function fetchParts (notice, { fetchImpl, unpack, onProgress }) {
   for (let i = 0; i < n; i++) {
     const p = parts[i]
     const res = await fetchImpl(urls[i].href)
-    if (!res.ok) throw errorWithCode(`mailbox: the download of part ${i + 1} of ${n} failed (${res.status})`, 'mailbox-fetch-failed')
+    if (!res.ok) throw Object.assign(errorWithCode(`mailbox: the download of part ${i + 1} of ${n} failed (${res.status})`, 'mailbox-fetch-failed'), { status: res.status })
     const bytes = await readBody(res, p.size, onProgress && ((got) => onProgress(done + got, total)))
     if (bytes.length !== p.size) throw errorWithCode(`mailbox: part ${i + 1} has ${bytes.length} bytes, the notice said ${p.size}`, 'mailbox-bad-content')
     if (await sha256Hex(bytes) !== p.sha256) throw errorWithCode(`mailbox: the hash of part ${i + 1} does not match`, 'mailbox-bad-content')

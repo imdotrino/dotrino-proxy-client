@@ -648,6 +648,15 @@ En los handlers `'message'`, el tercer argumento incluye:
 - `meta.queued`: `true` si venía de la cola offline.
 - `meta.queuedAt`: timestamp ISO de cuando se encoló.
 
+### Lo de la cola se acusa (0.74.0+, proxio ≥ 1.16.0)
+
+El cliente se identifica con `queueAck: true` y acusa cada mensaje de la cola (`queue-ack`) **cuando
+ya llegó a la app**: un sobre, después de abrirlo y emitir `message`; un aviso del buzón, cuando el
+archivo bajó entero; unas partes, cuando el mensaje está entero. Hasta entonces el proxio lo guarda,
+y si la conexión muere (Android mata la app que despertó el timbre) lo da a la siguiente. Un fallo
+pasajero del buzón (sin red, 5xx) no se acusa y vuelve; uno que no se arregla solo (404, contenido
+malo) sí. La app no tiene que hacer nada: lo que ya tenía lo descarta por su id, como siempre.
+
 ## El CDN de la cuenta: lo que no llegó se pide (0.66.0+)
 
 Un aparato que está siempre encendido (la terminal, la bóveda) guarda 7 días lo que manda sellado

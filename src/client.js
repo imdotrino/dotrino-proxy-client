@@ -6,7 +6,7 @@ import { BluetoothManager } from './ble/manager.js'
 import { LocalManager } from './local/manager.js'
 import { BLE_TAG, b64u, unb64u } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
-import { postToMailbox, fetchFromMailbox, isMailboxNotice, mailboxMessageId, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
+import { postToMailbox, fetchFromMailbox, isMailboxNotice, mailboxMessageId, mailboxTransient, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
 import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
 import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
@@ -47,6 +47,12 @@ const LAN_SKIP_MS = 2 * 60_000
 /**
  * Lo que acompaña a un mensaje entregado a la app (`via`, `fromPubkey`, `sealed`…).
  * @typedef {Record<string, any>} MessageMeta
+ */
+/**
+ * El acuse de un mensaje de la cola (proxio ≥ 1.16.0). Sale cuando se suelta la última retención
+ * (`hold`/`release`); `keep` lo anula: no se acusa y el proxio lo da otra vez en la próxima conexión
+ * (un fallo pasajero, como el buzón sin red).
+ * @typedef {{ hold: () => void, release: () => void, keep: () => void }} QueueAck
  */
 /** @typedef {(...args: any[]) => void} Handler */
 /**
@@ -441,6 +447,16 @@ export class WebSocketProxyClient {
     this._hasMessage = typeof options.hasMessage === 'function' ? options.hasMessage : null
     /** Lo que se está bajando del buzón ahora, por `<quién selló>|<id del mensaje>`. @type {Set<string>} */
     this._fetching = new Set()
+    // EL ACUSE DE LA COLA (proxio ≥ 1.16.0): lo que llega de la cola con `qid` se acusa cuando ya
+    // está entregado a la app (y un archivo del buzón, cuando bajó entero; unas partes, cuando el
+    // mensaje está entero). Hasta entonces el proxio lo guarda, y si esta conexión muere se lo da a
+    // la siguiente (dueño, 2026-12-15: el teléfono despertado por el timbre moría con la cola en RAM).
+    /** @type {number[]} */
+    this._ackIds = []
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    this._ackTimer = null
+    /** Los acuses de las partes, hasta que el mensaje está entero. @type {Map<string, Array<() => void>>} */
+    this._partAcks = new Map()
     /** Las huellas de lo que llegó en esta sesión: lo que ya se tiene, para contestar a un `offer`. */
     this._cdnSeen = new Set()
     /** @type {Promise<void>} las huellas se calculan en orden; un `offer` espera a las que van antes. */
@@ -2156,7 +2172,9 @@ export class WebSocketProxyClient {
         this._emit('error', { type: 'mailbox_failed', from, code: 'mailbox-bad-notice' })
         return
       }
-      this._fetchMailbox(from, opened, fullMeta)
+      const ack = fullMeta.queueAck
+      ack?.hold()
+      this._fetchMailbox(from, opened, fullMeta).then((ok) => { if (!ok) ack?.keep(); ack?.release() })
       return
     }
     if (isPart(opened)) {
@@ -2164,9 +2182,15 @@ export class WebSocketProxyClient {
       const sender = fullMeta.senderEncPub || fullMeta.fromPubkey || from || ''
       const id = opened.__dotrino_part?.id
       const key = `${sender}|${id}`
+      // Cada parte de la cola se acusa cuando el mensaje está entero (o falló): si la app muere a mitad,
+      // el proxio vuelve a dar las que ya llegaron.
+      const pack = /** @type {QueueAck | undefined} */ (fullMeta.queueAck)
+      if (pack) { pack.hold(); const l = this._partAcks.get(key) || []; l.push(pack.release); this._partAcks.set(key, l) }
+      const releaseParts = () => { const l = this._partAcks.get(key); this._partAcks.delete(key); l?.forEach((r) => r()) }
       let whole
       try { whole = this._parts.add(sender, opened) }
       catch (e) {
+        releaseParts()
         if (this._incoming.delete(key)) this._emit('incoming', from, { id, got: 0, of: opened.__dotrino_part.n, failed: true }, fullMeta)
         this._emit('error', { type: 'bad_part', from, code: codeOf(e) || 'bad-part', error: e })
         return
@@ -2175,7 +2199,7 @@ export class WebSocketProxyClient {
       if (whole !== null) {
         this._incoming.delete(key)
         this._emit('incoming', from, { id, got: n, of: n, done: true }, fullMeta)
-        this._emit('message', from, whole, { ...fullMeta, parts: n })
+        try { this._emit('message', from, whole, { ...fullMeta, parts: n }) } finally { releaseParts() }
         return
       }
       this._incoming.set(key, { from, meta: fullMeta })
@@ -2612,6 +2636,8 @@ export class WebSocketProxyClient {
     const msg = { type: 'identify', data, signature }
     if (this.app) msg.app = this.app
     if (!this.inbox) msg.inbox = false
+    // Lo de la cola se acusa cuando ya está en la app (proxio ≥ 1.16.0; uno anterior lo ignora).
+    msg.queueAck = true
     if (cert) msg.cert = cert // "una identidad": el proxy bindea este token también bajo tu maestra M
     // Acta de perfil: el proxy la verifica (va firmada) y bindea también el `profileId`, así
     // escribirle a la PERSONA llega a cualquiera de sus dispositivos. Ver acta-de-perfil.md.
@@ -2833,17 +2859,23 @@ export class WebSocketProxyClient {
     const mid = mailboxMessageId(notice)
     if (!mid) return this._downloadMailbox(from, notice, meta)
     const key = `${meta.senderEncPub || meta.fromPubkey || from || ''}|${mid}`
-    if (this._fetching.has(key)) return
+    // Ya se está bajando (otra copia del mismo aviso): esta se acusa, la otra lleva el archivo.
+    if (this._fetching.has(key)) return true
     this._fetching.add(key)
     try {
-      if (await this._hasMessage?.(mid, from, meta)) return
-      await this._downloadMailbox(from, notice, meta)
+      if (await this._hasMessage?.(mid, from, meta)) return true
+      return await this._downloadMailbox(from, notice, meta)
     } catch (e) {
       this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'has-message-failed', error: e })
+      return false
     } finally { this._fetching.delete(key) }
   }
 
-  /** @param {string} from @param {any} notice @param {MessageMeta} meta */
+  /**
+   * @param {string} from @param {any} notice @param {MessageMeta} meta
+   * @returns {Promise<boolean>} true si terminó (entregado, o un aviso que nunca va a bajar); false si
+   *   falló por algo pasajero (la red), y el aviso de la cola no se acusa: vuelve en la próxima conexión.
+   */
   async _downloadMailbox (from, notice, meta) {
     // LO QUE BAJA TAMBIÉN SE CUENTA (`incoming`), igual que las partes: sin esto, un archivo que
     // venía por el buzón no enseñaba ningún «recibiendo…» hasta llegar entero. En bloques de
@@ -2863,11 +2895,12 @@ export class WebSocketProxyClient {
     try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack, onProgress: progress }) } catch (e) {
       this._emit('incoming', from, { id, got: Math.max(last, 0), of, failed: true }, meta)
       this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'mailbox-failed', error: e })
-      return
+      return !mailboxTransient(e)
     }
     this._emit('incoming', from, { id, got: of, of, done: true }, meta)
     // Lo autentica el aviso, que llegó sellado: el hash y la llave venían dentro.
     this._handOpened(from, payload, { ...meta, viaMailbox: true })
+    return true
   }
 
 
@@ -3310,54 +3343,10 @@ export class WebSocketProxyClient {
         }
         break
       case 'message': {
-        const { from, message, timestamp, from_publickey, queued, queued_at } = data
-        let parsed = null
-        if (typeof message === 'string') {
-          try { parsed = JSON.parse(message) } catch (_) { parsed = null }
-        }
-        this._traffic.peer('in', 'proxy', { token: from || null, pubkey: from_publickey || this._tokenPubkeys.get(from) || null }, utf8Length(message))
-        // DE QUIÉN ES ESTE TOKEN, dicho por el proxio: `from_publickey` es la llave con la que esa
-        // conexión se identificó (firmado), más fiable que un saludo, que no autentica. Sin esto un
-        // token solo se conocía por el saludo, y si el saludo no llegaba (dos proxios federados) la
-        // política de canal directo (`acceptDirectFrom`) no lo reconocía: la otra punta se quedaba
-        // «negociando WebRTC» para siempre (dueño, 2026-12-06, la tablet con la terminal).
-        if (typeof from === 'string' && from && typeof from_publickey === 'string' && from_publickey && !this._tokenPubkeys.has(from)) {
-          this._tokenPubkeys.set(from, from_publickey)
-        }
-        if (this._rtc && parsed && parsed.t === RTC_TAG) {
-          // En Node la implementación se carga perezosa: una oferta que llega antes la necesita.
-          const rtc = this._rtc
-          if (resolvePeerConnection()) rtc.handleIncoming(from, parsed)
-          else this._prepareWebRTC().then(() => rtc.handleIncoming(from, parsed)).catch(() => {})
-          break
-        }
-        // La señalización del Bluetooth tampoco sube a la app, haya Bluetooth o no.
-        if (parsed && parsed.t === BLE_TAG) {
-          this._ble?.handleIncoming(from, parsed)
-          break
-        }
-        // El saludo se atiende AQUÍ, antes de `_deliver`: es del transporte y no sube a
-        // la app, así que `requireSealed` no lo ve pasar ni tiene que hacerle una
-        // excepción.
-        if (parsed && parsed.t === HELLO_TAG) {
-          this._onHello(from, parsed)
-          break
-        }
-        // El CDN de la cuenta (cdn.js): también del transporte.
-        if (parsed && parsed.t === CDN_TAG) {
-          this._onCdn(from, from_publickey, parsed)
-          break
-        }
-        if (this._accountMembers) {
-          this._cdnNoteSeen(message, from_publickey)
-          if (typeof from_publickey === 'string' && from_publickey) this._cdnKeepReceived(message, from_publickey)
-        }
-        this._deliver(from, parsed ?? message, {
-          raw: message, timestamp, via: 'proxy',
-          fromPubkey: from_publickey || null,
-          queued: !!queued,
-          queuedAt: queued_at || null
-        })
+        const { from, message, timestamp, from_publickey, queued, queued_at, qid } = data
+        const ack = this._queueAckFor(qid)
+        try { this._onProxyMessage(from, message, timestamp, from_publickey, queued, queued_at, ack) }
+        finally { ack?.release() }
         break
       }
       case 'disconnected':
@@ -3437,6 +3426,92 @@ export class WebSocketProxyClient {
       default:
         this._emit('unknown', data)
     }
+  }
+
+  /**
+   * Un mensaje que trae el proxio. `ack`: el acuse de la cola, si vino de ella con `qid`; quien
+   * termina después (abrir el sobre, el buzón, las partes) lo retiene (`hold`) y lo suelta al terminar.
+   * @param {string} from @param {any} message @param {any} timestamp @param {any} from_publickey
+   * @param {any} queued @param {any} queued_at @param {QueueAck | null} ack
+   */
+  _onProxyMessage (from, message, timestamp, from_publickey, queued, queued_at, ack) {
+    let parsed = null
+    if (typeof message === 'string') {
+      try { parsed = JSON.parse(message) } catch (_) { parsed = null }
+    }
+    this._traffic.peer('in', 'proxy', { token: from || null, pubkey: from_publickey || this._tokenPubkeys.get(from) || null }, utf8Length(message))
+    // DE QUIÉN ES ESTE TOKEN, dicho por el proxio: `from_publickey` es la llave con la que esa
+    // conexión se identificó (firmado), más fiable que un saludo, que no autentica. Sin esto un
+    // token solo se conocía por el saludo, y si el saludo no llegaba (dos proxios federados) la
+    // política de canal directo (`acceptDirectFrom`) no lo reconocía: la otra punta se quedaba
+    // «negociando WebRTC» para siempre (dueño, 2026-12-06, la tablet con la terminal).
+    if (typeof from === 'string' && from && typeof from_publickey === 'string' && from_publickey && !this._tokenPubkeys.has(from)) {
+      this._tokenPubkeys.set(from, from_publickey)
+    }
+    if (this._rtc && parsed && parsed.t === RTC_TAG) {
+      // En Node la implementación se carga perezosa: una oferta que llega antes la necesita.
+      const rtc = this._rtc
+      if (resolvePeerConnection()) rtc.handleIncoming(from, parsed)
+      else this._prepareWebRTC().then(() => rtc.handleIncoming(from, parsed)).catch(() => {})
+      return
+    }
+    // La señalización del Bluetooth tampoco sube a la app, haya Bluetooth o no.
+    if (parsed && parsed.t === BLE_TAG) {
+      this._ble?.handleIncoming(from, parsed)
+      return
+    }
+    // El saludo se atiende AQUÍ, antes de `_deliver`: es del transporte y no sube a
+    // la app, así que `requireSealed` no lo ve pasar ni tiene que hacerle una
+    // excepción.
+    if (parsed && parsed.t === HELLO_TAG) {
+      this._onHello(from, parsed)
+      return
+    }
+    // El CDN de la cuenta (cdn.js): también del transporte.
+    if (parsed && parsed.t === CDN_TAG) {
+      this._onCdn(from, from_publickey, parsed)
+      return
+    }
+    if (this._accountMembers) {
+      this._cdnNoteSeen(message, from_publickey)
+      if (typeof from_publickey === 'string' && from_publickey) this._cdnKeepReceived(message, from_publickey)
+    }
+    ack?.hold()
+    this._deliver(from, parsed ?? message, {
+      raw: message, timestamp, via: 'proxy',
+      fromPubkey: from_publickey || null,
+      queued: !!queued,
+      queuedAt: queued_at || null,
+      ...(ack ? { queueAck: ack } : {})
+    }).finally(() => ack?.release())
+  }
+
+  /**
+   * El acuse de un mensaje de la cola, una sola vez. Sin `qid` (proxio anterior a 1.16.0, o no vino
+   * de la cola), nada que acusar.
+   * @param {unknown} qid @returns {QueueAck | null}
+   */
+  _queueAckFor (qid) {
+    if (typeof qid !== 'number') return null
+    let holds = 1
+    let over = false
+    return {
+      hold: () => { holds++ },
+      release: () => { if (--holds > 0 || over) return; over = true; this._ackQueued(qid) },
+      keep: () => { over = true }
+    }
+  }
+
+  /** Los acuses salen juntos, en un frame. Si la conexión ya cayó, no salen: el proxio lo vuelve a dar. @param {number} qid */
+  _ackQueued (qid) {
+    this._ackIds.push(qid)
+    if (this._ackTimer) return
+    this._ackTimer = setTimeout(() => {
+      const ids = this._ackIds
+      this._ackIds = []
+      this._ackTimer = null
+      try { this._sendRaw({ type: 'queue-ack', ids }) } catch (_) { /* sin conexión: el proxio lo entrega otra vez */ }
+    }, 50)
   }
 
   /** ¿Conectado al proxio? Una sola fuente: la lee `_sendRaw` y la escalera (route.decision.js). */
