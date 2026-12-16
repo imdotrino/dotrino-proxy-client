@@ -26,6 +26,12 @@ Al arrancar prueba, en este orden, y la ventana dice qué consiguió:
 | 3 | **túnel** (Cloudflare o ngrok), del cajón `transport` del perfil | accesible a través del tercero, con sus límites. Le quita carga a Dotrino y se la pasa a otro |
 | 4 | **solo superpar** | no recibe conexiones de fuera, pero sí sirve (abajo) |
 
+**El caso normal es el 4, no el 1** (dueño, 2026-12-16: *«si yo pudiera hacerlo, no es algo que
+todo el mundo pudiera hacer»*). Abrir el router o tener IPv6 sin filtrar no se le pide a nadie:
+el nodo se diseña para servir como superpar (más túnel, si el usuario lo pone), y ser accesible
+es un extra que detecta solo. Caso medido: la red del dueño tiene IPv6 global, pero el router no
+deja entrar nada (ni ping ni TCP, en ningún puerto probado).
+
 **Superpar (funciona en los cuatro casos).** El nodo mantiene canales WebRTC abiertos con los
 aparatos que se apoyan en él y reenvía entre ellos lo que va sellado. El proxio central solo
 presenta (unos pocos mensajes al abrir cada canal), no lleva el tráfico. Lo abre el nodo hacia
