@@ -38,6 +38,23 @@ falta el TURN del perfil.
 Y sin hacer nada nuevo, en su red local ya ayuda: eso lo cubre la escalera actual (socket local,
 red local, Bluetooth).
 
+## La señalización la pone Dotrino, el tráfico los nodos
+
+Idea del dueño (2026-12-16): *«un nodo dedicado a administrar los WebRTC de los nodos quizás no
+sea tan costoso»*. Y no lo es: presentar (pasar ofertas y candidatos para abrir un canal WebRTC)
+son unos KB por conexión, una vez, al abrirla. Lo que hoy cuesta en el proxio es **reenviar
+datos** de quien no consigue ir directo.
+
+| Pieza | Qué hace | Quién lo paga |
+|---|---|---|
+| **señalización** (dedicado, de Dotrino) | presenta nodos y aparatos para que abran WebRTC | Dotrino, y es barato |
+| **superpares** (nodos de usuarios) | llevan el tráfico de quienes se apoyan en ellos | quien colabora |
+| **TURN del perfil** | cuando ni el superpar abre (NAT simétrico en los dos lados) | cada perfil |
+| **proxio** | lo último, si no queda nada de lo anterior | Dotrino, mucho menos que hoy |
+
+La señalización puede ser el mismo `proxy.dotrino.com` con otro papel: presenta siempre y
+reenvía solo cuando no queda otra.
+
 ## Dónde entra en la escalera
 
 El nodo es un camino antes del proxio central (escalón 6): si el aparato del otro lado no se
