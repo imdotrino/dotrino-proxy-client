@@ -81,14 +81,12 @@ va sellado de extremo a extremo. La ventana lo dice.
 1. **Quién admite un nodo: el nodo de señalización** de Dotrino. Es quien presenta, así que es
    quien decide a qué nodos presenta.
 2. **Qué se limita a quien no colabora:**
-   - en la red, **los paquetes a partir de cierto tamaño** (el umbral, por fijar): lo pequeño pasa
-     siempre, para que ninguna app quede inservible sin nodo;
-   - en gridgame, **un límite de crafteo**.
+   - en la red, **los paquetes de más de 64 KB**: lo pequeño (chat, jugadas, posiciones) pasa
+     siempre, para que ninguna app quede inservible sin nodo; se limitan fotos y archivos;
+   - en gridgame, **hasta 10 crafteos al día**.
 3. **Repo propio, pilar nuevo**: `dotrino-node`. Reúne el servidor de `dotrino-proxy` y el superpar;
    no los copia. Este documento se muda allí al crear el repo.
 4. **Ventana en iced**, como la de la bóveda.
-
-Falta fijar: el umbral de tamaño y el límite de crafteo.
 
 ## Fases
 
