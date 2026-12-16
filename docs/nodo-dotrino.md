@@ -83,7 +83,7 @@ pierde el nodo, no un aparato de la cuenta.
   cualquiera ve de quién es el nodo, y quitar la firma lo desvincula sin tocar el acta.
 - **Identidades de preferencia**: los perfiles que el nodo **desbloquea de los límites** (64 KB, 10
   crafteos al día), además de la cuenta de su dueño. Sirven para que un nodo cubra a la familia o
-  a los amigos. **Número limitado por nodo: 5** (propuesto, por confirmar). Se editan en la ventana;
+  a los amigos. **Número limitado por nodo: 5**. Se editan en la ventana;
   la lista va firmada por la cuenta del dueño y la señalización solo cuenta las 5 primeras. Un
   perfil desbloqueado por varios nodos cuenta en cada uno.
 - **El túnel se configura en el nodo**, cifrado en su disco; no sale del cajón `transport`.
