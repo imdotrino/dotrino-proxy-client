@@ -223,10 +223,20 @@ export interface ProfileTransport {
   ice?: () => Promise<{ iceServers: RTCIceServer[]; expires: number }>
   /** Two signed URLs for one new object in the profile's bucket. */
   mailbox?: () => Promise<{ put: string; get: string; key?: string; expires: number }>
+  /**
+   * The same two URLs from a server of this machine behind a tunnel (Cloudflare/ngrok; remote-agent
+   * gives it when the profile sets `TUNNEL_PROVIDER`). Tried before `mailbox`; if it fails, the
+   * mailbox, then the proxy in parts. Throws `no-tunnel` when the profile has none.
+   */
+  tunnel?: () => Promise<{ put: string; get: string; expires: number }>
 }
 
+/** "Could not download it": the receiver of a notice tells the sender, who sends it again by the next step. */
+export interface MailboxNack { t: '__dotrino_mailbox_nack'; id: string; rid: string; via?: 'tunnel' | 'mailbox'; code: string; status?: number }
+export const MAILBOX_NACK_TAG: '__dotrino_mailbox_nack'
+
 /** What goes through the proxy when a message rides the mailbox. */
-export interface MailboxNotice { t: '__dotrino_mailbox'; get: string; sha256: string; size: number; k: 'bin' | 'json'; expires: number }
+export interface MailboxNotice { t: '__dotrino_mailbox'; get: string; sha256: string; size: number; k: 'bin' | 'json'; expires: number; id?: string; via?: 'tunnel' | 'mailbox'; rid?: string }
 export const MAILBOX_TAG: '__dotrino_mailbox'
 
 export interface DisablePushOptions {

@@ -149,6 +149,15 @@ export function mailboxTransient (e) {
   return typeof status !== 'number' || status >= 500 || status === 429 || status === 408
 }
 
+/**
+ * «NO PUDE BAJARLO» (dueño, 2026-12-15): quien recibe un aviso y no lo baja se lo dice a quien lo
+ * mandó, sellado, con el id del mensaje y la instancia (`rid`) que vinieron en el aviso. Quien lo
+ * mandó lo reenvía por el siguiente escalón. `{ t, id, rid, via, code, status? }`.
+ */
+export const MAILBOX_NACK_TAG = '__dotrino_mailbox_nack'
+/** @param {any} o */
+export const isMailboxNack = (o) => !!(o && typeof o === 'object' && o.t === MAILBOX_NACK_TAG && typeof o.id === 'string')
+
 /** @param {any} o */
 export const isMailboxNotice = (o) => !!(o && typeof o === 'object' && o.t === MAILBOX_TAG)
 

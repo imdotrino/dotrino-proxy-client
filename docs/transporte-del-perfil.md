@@ -14,6 +14,14 @@
 > - **El TURN del perfil y el buzón S3 del perfil se quedan.** El buzón va antes que el proxio.
 >   El TURN del proxio no vuelve.
 >
+> **Y el mismo día, el túnel vuelve con respaldo** (proxy-client 0.75.0, remote-agent 0.62.0): *«me
+> suma los túneles de ngrok y cloudflare, solamente si al fallar subiera de escalón y no fallara
+> silenciosamente como lo hizo»*. Va antes del buzón S3 (es gratis). Falló en silencio por dos
+> lados, y los dos se cierran: al subir, el túnel REEMPLAZABA al bucket (si no abría, el envío
+> fallaba entero); ahora se prueba el siguiente almacén y se avisa (`transport_step_failed`). Al
+> bajar, quien recibía emitía `mailbox_failed` y quien enviaba no se enteraba; ahora le contesta
+> (`__dotrino_mailbox_nack`) y quien envía reenvía desde el escalón siguiente. Detalle en el README.
+>
 > La escalera desde el 2026-12-15:
 >
 > | | Camino | Lleva |
@@ -22,11 +30,12 @@
 > | 2 | WebRTC directo | todo |
 > | 3 | Bluetooth | todo (lento) |
 > | 4 | WebRTC por el TURN del perfil | todo |
-> | 5 | buzón del perfil (S3, asíncrono) | lo de más de 768 KB sin canal directo |
+> | 5a | túnel del agente (Cloudflare/ngrok, asíncrono) | lo de más de 768 KB sin canal directo, si el perfil lo pide |
+> | 5b | buzón del perfil (S3, asíncrono) | lo mismo, si no hay túnel o falló |
 > | 6 | el proxio, en partes | 25 MB en vivo, 8 MB en la cola |
 >
-> Lo de más de 768 KB espera hasta 10 s al canal directo; si no abre, buzón; si no hay buzón,
-> proxio en partes; si no cabe, `needs-direct-or-config` (proxy-client 0.72.0).
+> Lo de más de 768 KB espera hasta 10 s al canal directo; si no abre, túnel; si no, buzón; si no,
+> proxio en partes; si no cabe, `needs-direct-or-config` con lo que dijo cada uno (proxy-client 0.75.0).
 
 ## 1. Qué cambia
 
@@ -143,10 +152,10 @@ y cifrado con la misma llave, un nonce por parte y `i/n` autenticado. El aviso l
 [{ get, sha256, size }]` en vez de `get`/`sha256`. Tope: 2 GB en total (antes 512 MB). Quien
 recibe sigue armando el mensaje entero en memoria: la app lo recibe entero.
 
-**El servidor propio por túnel (remote-agent 0.49.0 a 0.58) se quitó el 2026-12-15**: Cloudflare
-Quick Tunnel y ngrok tienen límites muy bajos (dueño). `TUNNEL_PROVIDER` y `NGROK_AUTHTOKEN` en el
-cajón ya no hacen nada. La dirección del 2026-12-07 («lo grande se pide al que lo envía, por un
-túnel») queda descartada.
+**El servidor propio por túnel** (remote-agent 0.49.0 a 0.60.0) se quitó el 2026-12-15 por fallar
+en silencio y volvió el mismo día como un escalón con respaldo (remote-agent 0.62.0): con
+`TUNNEL_PROVIDER` (y `NGROK_AUTHTOKEN` para ngrok) en el cajón, el agente da `transport.tunnel()`
+además de `transport.mailbox()`, y el pilar prueba el túnel primero. Ya no reemplaza al bucket.
 
 ## 5. Sin camino: error claro
 
@@ -234,4 +243,4 @@ Más de 25 MB (u 8 MB con el otro desconectado), sin canal directo ni TURN ni bu
 
 - **Drive como buzón:** sirve entre aparatos de la misma cuenta de Google (`appDataFolder`). Para
   otra persona exige enlace público y ata la transferencia a la cuenta de Google.
-- **Túnel**: descartado el 2026-12-15 (límites de Cloudflare y ngrok muy bajos).
+- **Túnel**: quitado y vuelto el 2026-12-15, ahora con respaldo (ver arriba).

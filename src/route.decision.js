@@ -110,8 +110,9 @@ export function decideRoute (s) {
     out = { ...base, route: 'proxy', upgrade: s.rtcAvailable || s.bleAvailable }
   } else {
     // Lo grande espera un rato al canal directo, si hay con quién y con qué. Si no se abre, va al
-    // buzón del perfil; si no hay buzón, por el proxio en partes si cabe (25 MB en vivo, 8 MB en
-    // la cola). El túnel (Cloudflare/ngrok) se quitó el 2026-12-15: sus límites eran muy bajos.
+    // almacén (`mailbox`: el túnel del agente y después el buzón del perfil, client.js
+    // `_sendViaMailbox`, que si fallan sigue por el proxio); si no hay, por el proxio en partes si
+    // cabe (25 MB en vivo, 8 MB en la cola).
     const waits = s.peerOnline
     if (waits && s.directArrives) out = { ...base, route: 'first-direct', parts: true, waitsDirect: true, ifChannelDrops: s.size === 'bigger' ? 'error' : 'proxy' }
     else if (s.mailbox) out = { ...base, route: 'mailbox', waitsDirect: waits }

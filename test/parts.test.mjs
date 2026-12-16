@@ -346,14 +346,38 @@ test('routeTo dice por dónde va: proxio, canal directo o sin conexión', async 
   assert.equal(await a.routeTo('B'), 'offline')
 })
 
-test('buzón: un perfil con transporte pero sin buzón dice needs-direct-or-config (el contrato), con la causa dentro', async () => {
+test('buzón: un perfil sin buzón sigue por el proxio; si tampoco cabe ahí, needs-direct-or-config con la causa dentro', async () => {
   const { a, keyB } = await par()
+  const errs = []
+  a.on('error', (e) => errs.push(e))
   a.setTransport({ mailbox: async () => { throw Object.assign(new Error('transport: there is no mailbox in this profile'), { code: 'no-mailbox' }) } })
-  await assert.rejects(a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 2), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
+  await a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 2), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
+  assert.ok(a.sent.length > 1 && a.sent.every((f) => !f.direct), 'salió por el proxio en partes')
+  assert.deepEqual(errs, [], 'no tener buzón no es un fallo: no se avisa')
+  a.sent.length = 0
+  await assert.rejects(a.sendSealedTo('B', big(RELAY_MAX_CHARS + 1), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
     (e) => e.code === 'needs-direct-or-config' && e.cause?.code === 'no-mailbox')
-  // Otro fallo del buzón sigue siendo ese fallo: no se disfraza.
+  assert.equal(a.sent.length, 0)
+})
+
+test('buzón que falla: se avisa (transport_step_failed) y sube de escalón, al proxio en partes', async () => {
+  const { a, b, keyB, received, errores, deliver } = await par()
+  const errs = []
+  a.on('error', (e) => errs.push(e))
   a.setTransport({ mailbox: async () => { throw Object.assign(new Error('boom'), { code: 'turn-provider-error' }) } })
-  await assert.rejects(a.sendSealedTo('B', big(QUEUE_MAX_CHARS * 2), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }), { code: 'turn-provider-error' })
+  const msg = big(QUEUE_MAX_CHARS * 2)
+  await a.sendSealedTo('B', msg, { peerPubkey: 'PK-B', peerEncPub: keyB.encPub })
+  assert.equal(errs.length, 1)
+  assert.equal(errs[0].type, 'transport_step_failed')
+  assert.equal(errs[0].step, 'mailbox')
+  assert.equal(errs[0].code, 'turn-provider-error')
+  await deliver(a.sent)
+  assert.deepEqual(errores, [])
+  assert.equal(received[0].payload.image.data, msg.image.data)
+  // Y si tampoco cabe en el proxio, el error dice lo que dijo el buzón.
+  a.sent.length = 0
+  await assert.rejects(a.sendSealedTo('B', big(RELAY_MAX_CHARS + 1), { peerPubkey: 'PK-B', peerEncPub: keyB.encPub }),
+    (e) => e.code === 'needs-direct-or-config' && /mailbox: boom/.test(e.message))
 })
 
 test('reenviado por el buzón con el mismo id: quien ya lo tiene no lo baja otra vez (el «archivo fantasma»)', async () => {
@@ -390,7 +414,11 @@ test('un aviso del buzón sin id (de antes de la 0.71.0) se baja como siempre, s
   const { a, b, keyB, received, deliver } = await par()
   withMailbox(a, b)
   b.updateConfig({ hasMessage: () => { throw new Error('no se pregunta') } })
-  await a.sendSealed('PK-B', big(2 * 1024 * 1024), { peerEncPub: keyB.encPub })
+  // El cliente de ahora siempre le pone id: el aviso viejo se arma a mano.
+  const { postToMailbox } = await import('../src/mailbox.js')
+  const notice = await postToMailbox(a._transport, JSON.stringify(big(2 * 1024 * 1024)), { fetchImpl: a._fetch })
+  assert.equal(notice.id, undefined)
+  await a.sendSealed('PK-B', notice, { peerEncPub: keyB.encPub })
   await deliver(a.sent)
   assert.equal(received.length, 1)
 })

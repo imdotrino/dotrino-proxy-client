@@ -6,7 +6,7 @@ import { BluetoothManager } from './ble/manager.js'
 import { LocalManager } from './local/manager.js'
 import { BLE_TAG, b64u, unb64u } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
-import { postToMailbox, fetchFromMailbox, isMailboxNotice, mailboxMessageId, mailboxTransient, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
+import { postToMailbox, fetchFromMailbox, isMailboxNotice, isMailboxNack, mailboxMessageId, mailboxTransient, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK, MAILBOX_NACK_TAG } from './mailbox.js'
 import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
 import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
@@ -36,6 +36,19 @@ const SPEAKS = ['binary', 'parts']
 const DIRECT_WAIT_MS = 10000
 /** Tras fallar una negociación por la red local, cuánto va por el proxio la siguiente con ese token. */
 const LAN_SKIP_MS = 2 * 60_000
+/** Los almacenes de lo grande, en orden (`_sendViaMailbox`): el túnel del agente y el buzón del perfil. */
+const STORE_STEPS = ['tunnel', 'mailbox']
+/** Códigos de un escalón que no está configurado: se salta sin avisar. */
+const NOT_CONFIGURED = new Set(['no-tunnel', 'no-mailbox', 'no-transport-permission'])
+/** Lo enviado por un almacén se guarda esto, por si quien recibe no lo baja. */
+const BIG_KEEP_MS = 60 * 60 * 1000
+/** Y entre todo lo guardado, como mucho esto (sale lo más viejo). */
+const BIG_KEEP_BYTES = 1024 * 1024 * 1024
+/** Un escalón que no le sirvió a un destinatario se salta con él esto. */
+const STEP_SKIP_MS = 10 * 60 * 1000
+/**
+ * @typedef {{ payload: any, m: Measured, opts: any, step: number, pks: Set<string>, at: number }} BigSent
+ */
 
 /** @typedef {import('./index.js').WebSocketProxyClientOptions} WebSocketProxyClientOptions */
 /** @typedef {import('./index.js').SignFn} SignFn */
@@ -457,6 +470,15 @@ export class WebSocketProxyClient {
     this._ackTimer = null
     /** Los acuses de las partes, hasta que el mensaje está entero. @type {Map<string, Array<() => void>>} */
     this._partAcks = new Map()
+    // LO GRANDE QUE SALIÓ POR UN ALMACÉN (túnel o buzón) SE GUARDA UN RATO (dueño, 2026-12-15: el
+    // túnel vuelve «solamente si al fallar sube de escalón y no falla silenciosamente»). Si quien
+    // recibe no puede bajarlo, contesta `mailbox-nack` y se reenvía por el siguiente escalón.
+    /** @type {Map<string, BigSent>} por el id del mensaje */
+    this._bigSent = new Map()
+    /** Escalones que fallaron con un destinatario y hasta cuándo se saltan: `<pk>|<escalón>` → ms. @type {Map<string, number>} */
+    this._stepSkip = new Map()
+    /** Esta instancia: va en el aviso y el «no pude bajarlo» vuelve con ella (la misma llave puede tener varias). */
+    this._instanceId = randomId()
     /** Las huellas de lo que llegó en esta sesión: lo que ya se tiene, para contestar a un `offer`. */
     this._cdnSeen = new Set()
     /** @type {Promise<void>} las huellas se calculan en orden; un `offer` espera a las que van antes. */
@@ -1237,16 +1259,16 @@ export class WebSocketProxyClient {
         const token = here || await this.locate(pk, { app: opts.app })
         const r = await this._decideRoute(token, m, 'pubkey', pk)
         if (r.error !== 'none') return r
-        return { pk, token: r.route === 'mailbox' ? null : token, route: r.route }
+        return { pk, token: r.route === 'mailbox' ? null : token, route: r.route, seen: token }
       }))
       const bad = routes.find((r) => 'error' in r)
       if (bad) throw this._routeError(/** @type {any} */ (bad), m)
-      const ok = /** @type {Array<{ pk: string, token: string | null, route: string }>} */ (/** @type {unknown} */ (routes))
+      const ok = /** @type {Array<{ pk: string, token: string | null, route: string, seen?: string | null }>} */ (/** @type {unknown} */ (routes))
       // Por su token (canal directo o el proxio en vivo); ya se esperó al directo: no se espera otra vez.
       for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar, id, waited: true })
       // Los que van por el buzón comparten UNA subida: a cada uno solo le va el aviso.
-      const byMailbox = ok.filter((r) => r.route === 'mailbox').map((r) => r.pk)
-      if (byMailbox.length) await this._sendViaMailbox(byMailbox, m, { peerEncPub, pilar, id, ...opts })
+      const byMailbox = ok.filter((r) => r.route === 'mailbox')
+      if (byMailbox.length) await this._sendViaMailbox(byMailbox.map((r) => r.pk), payload, m, { peerEncPub, pilar, id, ...opts }, 0, Object.fromEntries(byMailbox.map((r) => [r.pk, /** @type {any} */ (r).seen || null])))
       // Los desconectados, a la cola del proxio por su llave, en partes.
       const queued = ok.filter((r) => !r.token && r.route === 'proxy').map((r) => r.pk)
       if (queued.length) await this._sendSealedByPubkey(queued, payload, m, { peerEncPub, pilar, ...opts })
@@ -1317,9 +1339,9 @@ export class WebSocketProxyClient {
    *
    * @param {string|string[]} toTokens
    * @param {any} payload
-   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean, id?:string, waited?:boolean }} [opts]  `id`: como en `sendSealed`; `waited`: interno, ya se esperó al canal directo
+   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean, id?:string, waited?:boolean, noStores?:boolean }} [opts]  `id`: como en `sendSealed`; `waited`: interno, ya se esperó al canal directo; `noStores`: interno, ni túnel ni buzón (ya fallaron)
    */
-  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false, id, waited = false } = {}) {
+  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false, id, waited = false, noStores = false } = {}) {
     const tokens = Array.isArray(toTokens) ? toTokens : [toTokens]
     if (!peerEncPub) {
       // Si la app no lo dice, lo dice el SALUDO: `helloTo` dejó apuntado de quién es
@@ -1338,7 +1360,7 @@ export class WebSocketProxyClient {
     // mensaje del camino que toca sale en partes. El tamaño de parte lo decide el camino
     // de ahora: el canal directo admite mucho menos por mensaje que el proxio.
     const m = this._measure(payload)
-    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar, id, waited)
+    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar, id, waited, noStores)
     let direct = tokens.length === 1 && !!this._directFor(tokens[0])
     let size = m.bin ? (direct ? DIRECT_PART_BYTES : PROXY_PART_BYTES) : (direct ? DIRECT_PART_CHARS : PROXY_PART_CHARS)
     const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
@@ -1360,7 +1382,7 @@ export class WebSocketProxyClient {
         direct = true
         size = m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS
       } else if (tokens.length === 1 && peerPubkey && typeof this._transport?.mailbox === 'function') {
-        await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar, id })
+        await this._sendViaMailbox([peerPubkey], payload, m, { peerEncPub, pilar, id }, 0, { [peerPubkey]: tokens[0] })
         return
       } else {
         throw needsDirectOrConfig(m.len, m.bin)
@@ -1382,13 +1404,13 @@ export class WebSocketProxyClient {
   /**
    * Sellar y mandar a UN token cuyo dueño se conoce, por el camino que decide la escalera
    * (route.decision.js). Lo que la escalera dice es lo que se hace: aquí solo se ejecuta.
-   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar @param {string} [id] @param {boolean} [waited]
+   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar @param {string} [id] @param {boolean} [waited] @param {boolean} [noStores]
    */
-  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar, id, waited = false) {
+  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar, id, waited = false, noStores = false) {
     if (this._local?.available && !this._local.isOpen(token)) await this._openLocal([peerPubkey])
-    const r = await this._decideRoute(token, m, 'token', peerPubkey, waited)
+    const r = await this._decideRoute(token, m, 'token', peerPubkey, waited, noStores)
     if (r.error !== 'none') throw this._routeError(r, m)
-    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar, id }); return }
+    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], payload, m, { peerEncPub, pilar, id }, 0, { [peerPubkey]: token }); return }
     const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
     // Entero: por el canal abierto, o por el proxio subiendo de escalón por debajo.
     if (!r.parts) { this._sendToTokenOrQueue(token, await sealPiece(m.bin ? m.whole : payload), peerPubkey); return }
@@ -1410,7 +1432,7 @@ export class WebSocketProxyClient {
    * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey]
    * @returns {import('./route.decision.js').RouteSituation}
    */
-  _routeFacts (token, m, addressing, pubkey) {
+  _routeFacts (token, m, addressing, pubkey, noStores = false) {
     // El mejor canal abierto lo dice `_directFor` (una sola fuente): basta con saber cuál es.
     const d = token ? this._directFor(token) : null
     const socket = !!d && d === this._local
@@ -1420,7 +1442,9 @@ export class WebSocketProxyClient {
       addressing, size: sizeClass(m),
       proxyConnected: this._proxyOpen(),
       localAvailable: !!this._local?.available, rtcAvailable: !!this._rtc, bleAvailable: !!this._ble?.available,
-      turnConfigured: !!this._transport?.ice, mailbox: typeof this._transport?.mailbox === 'function',
+      turnConfigured: !!this._transport?.ice,
+      // El escalón de los almacenes: el túnel del agente y el buzón del perfil (`_sendViaMailbox`).
+      mailbox: !noStores && (typeof this._transport?.mailbox === 'function' || typeof this._transport?.tunnel === 'function'),
       channel: bestChannel({ socket, rtcChannel: d && !ble && !socket ? (turn ? 'turn' : 'direct') : 'none', ble }),
       peerOnline: !!token,
       directArrives: false,
@@ -1441,14 +1465,14 @@ export class WebSocketProxyClient {
 
   /**
    * La escalera, con la espera al canal directo cuando ella la pide (`waited`: ya se esperó).
-   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey] @param {boolean} [waited]
+   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey] @param {boolean} [waited] @param {boolean} [noStores]
    */
-  async _decideRoute (token, m, addressing, pubkey, waited = false) {
-    const r = decideRoute(this._routeFacts(token, m, addressing, pubkey))
+  async _decideRoute (token, m, addressing, pubkey, waited = false, noStores = false) {
+    const r = decideRoute(this._routeFacts(token, m, addressing, pubkey, noStores))
     if (!r.waitsDirect || !token || waited) return r
     // Después de esperar, lo que cuenta es lo que hay abierto ahora.
     await this._waitDirect(token)
-    return decideRoute(this._routeFacts(token, m, addressing, pubkey))
+    return decideRoute(this._routeFacts(token, m, addressing, pubkey, noStores))
   }
 
   /**
@@ -2166,6 +2190,11 @@ export class WebSocketProxyClient {
    * @param {MessageMeta} fullMeta
    */
   _handOpened (from, opened, fullMeta) {
+    // «No pude bajarlo» de alguien a quien se le mandó algo por un almacén. Solo sellado (dice quién).
+    if (isMailboxNack(opened)) {
+      if (fullMeta.sealed && !fullMeta.viaMailbox) this._onMailboxNack(from, opened, fullMeta)
+      return
+    }
     if (isMailboxNotice(opened)) {
       // Solo sellado y de primer nivel: un aviso dentro de lo bajado de un buzón no se sigue.
       if (!fullMeta.sealed || fullMeta.viaMailbox) {
@@ -2822,26 +2851,150 @@ export class WebSocketProxyClient {
   }
 
   /**
-   * POR EL BUZÓN DEL PERFIL (mailbox.js): el mensaje se cifra con una llave nueva y se sube UNA
-   * vez; a cada destinatario le va por el proxio un aviso sellado para él (URL, llave y hash).
-   * @param {string[]} pks
-   * @param {Measured} m
+   * LOS ALMACENES, EN ORDEN, Y SI NO EL PROXIO (dueño, 2026-12-15). Lo grande sin canal directo:
+   *
+   *   1. el TÚNEL del agente (`transport.tunnel()`, remote-agent: un servidor de esta máquina detrás
+   *      de Cloudflare o ngrok), que es gratis;
+   *   2. el BUZÓN del perfil (`transport.mailbox()`, su bucket S3);
+   *   3. el PROXIO en partes, si cabe (25 MB en vivo, 8 MB en la cola);
+   *   4. si nada sirve, `needs-direct-or-config` con lo que dijo cada escalón (`causes`).
+   *
+   * El mensaje se cifra con una llave nueva y se sube UNA vez; a cada destinatario le va por el
+   * proxio un aviso sellado para él (URL, llave y hash). UN ESCALÓN QUE FALLA NO PARA EL ENVÍO: se
+   * dice (`error` con `type: 'transport_step_failed'`) y se prueba el siguiente. Y si después quien
+   * recibe no puede bajarlo, contesta (`mailbox-nack`) y se reenvía desde el escalón siguiente
+   * (`_onMailboxNack`): el túnel se quitó una vez por fallar en silencio, y vuelve con esto.
+   * Un escalón que no está configurado (`no-tunnel`, `no-mailbox`, `no-transport-permission`) se
+   * salta sin avisar: no es un fallo.
+   * @param {string[]} pks @param {any} payload @param {Measured} m
    * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string }} [opts]
+   * @param {number} [from]  el primer escalón que se prueba (índice en `STORE_STEPS`)
+   * @param {Record<string, string | null>} [known]  el token de cada destinatario, si ya se sabe
    */
-  async _sendViaMailbox (pks, m, { peerEncPub, pilar = false, id, ...opts } = {}) {
-    const transport = this._transport
-    if (typeof transport?.mailbox !== 'function') throw needsDirectOrConfig(m.len, m.bin)
-    // El transporte del perfil existe pero su cajón no tiene buzón (`no-mailbox`, o la bóveda no
-    // dio el cajón: `no-transport-permission`): para quien manda es lo mismo que no tener nada
-    // configurado, y el contrato de eso es `needs-direct-or-config` (las apps lo esperan para
-    // decir «espera un camino directo» en vez de reintentar para siempre). La causa va dentro.
-    const notice = await postToMailbox(/** @type {any} */ (transport), m.whole, { fetchImpl: this._fetch, id }).catch((/** @type {any} */ e) => {
-      if (e?.code !== 'no-mailbox' && e?.code !== 'no-transport-permission') throw e
-      throw Object.assign(needsDirectOrConfig(m.len, m.bin), { cause: e })
-    })
-    await this.sendSealed(pks, notice, { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts })
+  async _sendViaMailbox (pks, payload, m, { peerEncPub, pilar = false, id, ...opts } = {}, from = 0, known = {}) {
+    const transport = /** @type {any} */ (this._transport)
+    // Sin id no se podría contestar «no pude bajarlo»: se le pone uno.
+    const mid = id || randomId()
+    /** @type {any[]} lo que dijo cada escalón que no sirvió */
+    const causes = []
+    let rest = [...pks]
+    for (let i = from; i < STORE_STEPS.length && rest.length; i++) {
+      const step = STORE_STEPS[i]
+      const fn = transport?.[step]
+      if (typeof fn !== 'function') continue
+      const use = rest.filter((pk) => !this._skips(pk, step))
+      if (!use.length) continue
+      let notice
+      try {
+        notice = await postToMailbox({ mailbox: () => fn.call(transport) }, m.whole, { fetchImpl: this._fetch, id: mid })
+      } catch (e) {
+        const code = codeOf(e) || `${step}-failed`
+        causes.push(Object.assign(e instanceof Error ? e : new Error(String(e)), { step, code }))
+        if (!NOT_CONFIGURED.has(code)) this._emit('error', { type: 'transport_step_failed', step, code, to: use, id: mid, error: e })
+        continue
+      }
+      await this.sendSealed(use, { ...notice, via: step, rid: this._instanceId }, { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts })
+      this._keepBig(mid, { payload, m, opts: { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts }, step: i, pks: use })
+      rest = rest.filter((pk) => !use.includes(pk))
+    }
+    if (rest.length) await this._sendByProxyLast(rest, payload, m, { ...(peerEncPub ? { peerEncPub } : {}), pilar, id: mid, ...opts }, causes, known)
   }
 
+  /**
+   * El último escalón: el proxio en partes, por su token si está conectado (hasta 25 MB) o a la
+   * cola por su llave (hasta 8 MB). Se mira que quepa para TODOS antes de mandar nada.
+   * @param {string[]} pks @param {any} payload @param {Measured} m
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string }} opts
+   * @param {any[]} causes  lo que dijeron los escalones de antes
+   * @param {Record<string, string | null>} known  el token de cada destinatario, si ya se sabe
+   */
+  async _sendByProxyLast (pks, payload, m, opts, causes, known) {
+    const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
+    const queueMax = m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS
+    const where = await Promise.all(pks.map(async (pk) => ({ pk, token: known[pk] || this._directTokenFor(pk, opts.app) || await this.locate(pk, { app: opts.app }) })))
+    if (where.some(({ token }) => m.len > (token ? relayMax : queueMax))) {
+      const e = needsDirectOrConfig(m.len, m.bin)
+      const said = causes.filter((c) => !NOT_CONFIGURED.has(c.code)).map((c) => `${c.step}: ${c.message}`)
+      if (said.length) e.message += ` (${said.join('; ')})`
+      throw Object.assign(e, { causes, ...(causes.length ? { cause: causes[causes.length - 1] } : {}) })
+    }
+    const { peerEncPub, pilar, id, ...rest } = opts
+    for (const { pk, token } of where) {
+      if (token) await this.sendSealedTo(token, payload, { peerPubkey: pk, peerEncPub, pilar, id, waited: true, noStores: true })
+    }
+    const queued = where.filter(({ token }) => !token).map(({ pk }) => pk)
+    if (queued.length) await this._sendSealedByPubkey(queued, payload, m, { peerEncPub, pilar, ...rest })
+  }
+
+  /** ¿Se salta este escalón con este destinatario? (falló hace poco) @param {string} pk @param {string} step */
+  _skips (pk, step) {
+    const until = this._stepSkip.get(`${pk}|${step}`)
+    if (!until) return false
+    if (until > Date.now()) return true
+    this._stepSkip.delete(`${pk}|${step}`)
+    return false
+  }
+
+  /**
+   * Guarda lo enviado por un almacén para poder reenviarlo si quien recibe no lo baja: una hora, y
+   * como mucho `BIG_KEEP_BYTES` entre todos (sale lo más viejo).
+   * @param {string} id @param {{ payload: any, m: Measured, opts: any, step: number, pks: string[] }} e
+   */
+  _keepBig (id, { payload, m, opts, step, pks }) {
+    const now = Date.now()
+    for (const [k, v] of this._bigSent) if (now - v.at > BIG_KEEP_MS) this._bigSent.delete(k)
+    const prev = this._bigSent.get(id)
+    const all = new Set([...(prev && prev.step === step ? prev.pks : []), ...pks])
+    this._bigSent.delete(id)
+    this._bigSent.set(id, { payload, m, opts, step, pks: all, at: now })
+    let total = 0
+    for (const v of this._bigSent.values()) total += v.m.len
+    for (const [k, v] of this._bigSent) {
+      if (total <= BIG_KEEP_BYTES || k === id) break
+      this._bigSent.delete(k)
+      total -= v.m.len
+    }
+  }
+
+  /**
+   * Quien recibió el aviso no pudo bajarlo (`mailbox-nack`): ese escalón se salta con él un rato
+   * y el mensaje se le reenvía desde el siguiente. Si ya no se tiene (pasó la hora, o esta
+   * instancia no lo mandó con este id), se dice: `error` con `type: 'send_failed'`.
+   * @param {string} token  la conexión de quien contesta @param {any} nack @param {MessageMeta} meta
+   */
+  _onMailboxNack (token, nack, meta) {
+    // De otra instancia con la misma llave (otra app del mismo navegador): no es nuestro.
+    if (nack.rid !== this._instanceId) return
+    const from = meta.fromPubkey
+    const big = typeof nack.id === 'string' ? this._bigSent.get(nack.id) : undefined
+    const pk = big ? [...big.pks].find((p) => samePubkey(p, from)) : undefined
+    const step = big ? STORE_STEPS[big.step] : (STORE_STEPS.includes(nack.via) ? nack.via : null)
+    if (step) this._stepSkip.set(`${pk || from}|${step}`, Date.now() + STEP_SKIP_MS)
+    if (!big || !pk) {
+      this._emit('error', { type: 'send_failed', id: nack.id, to: from, step, code: 'mailbox-nack-gone', remoteCode: nack.code })
+      return
+    }
+    big.pks.delete(pk)
+    if (!big.pks.size) this._bigSent.delete(nack.id)
+    this._emit('error', { type: 'transport_step_failed', step, code: nack.code || 'mailbox-failed', to: [pk], id: nack.id, remote: true })
+    this._sendViaMailbox([pk], big.payload, big.m, { ...big.opts, id: nack.id }, big.step + 1, { [pk]: token || null })
+      .catch((e) => this._emit('error', { type: 'send_failed', id: nack.id, to: pk, code: codeOf(e) || 'send-failed', error: e }))
+  }
+
+  /**
+   * No se pudo bajar un aviso: se le dice a quien lo mandó, para que lo reenvíe por otro escalón.
+   * @param {string} from @param {any} notice @param {MessageMeta} meta @param {unknown} e
+   * @returns {Promise<boolean>} si salió el aviso
+   */
+  async _nackMailbox (from, notice, meta, e) {
+    const pk = meta.fromPubkey
+    if (!pk || !mailboxMessageId(notice) || typeof notice.rid !== 'string') return false
+    const status = /** @type {any} */ (e)?.status
+    try {
+      await this.sendSealedTo(from, { t: MAILBOX_NACK_TAG, id: notice.id, rid: notice.rid, via: notice.via, code: codeOf(e) || 'mailbox-failed', ...(typeof status === 'number' ? { status } : {}) }, { peerPubkey: pk })
+      return true
+    } catch (_) { return false }
+  }
 
   /**
    * Llegó un aviso del buzón: se baja, se comprueba y se entrega como si hubiera llegado por el
@@ -2895,6 +3048,10 @@ export class WebSocketProxyClient {
     try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack, onProgress: progress }) } catch (e) {
       this._emit('incoming', from, { id, got: Math.max(last, 0), of, failed: true }, meta)
       this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'mailbox-failed', error: e })
+      // SE LE DICE A QUIEN LO MANDÓ (dueño, 2026-12-15): lo reenvía por el siguiente escalón. Con
+      // eso dicho, este aviso está terminado aunque el fallo fuera pasajero: ya no hace falta que
+      // la cola lo vuelva a dar. Si no se pudo decir, como antes.
+      if (await this._nackMailbox(from, notice, meta, e)) return true
       return !mailboxTransient(e)
     }
     this._emit('incoming', from, { id, got: of, of, done: true }, meta)
@@ -3694,6 +3851,11 @@ function urlBase64ToUint8Array (base64String) {
   const output = new Uint8Array(raw.length)
   for (let i = 0; i < raw.length; i++) output[i] = raw.charCodeAt(i)
   return output
+}
+
+/** Un id al azar, en hexadecimal. */
+function randomId () {
+  return Array.from(globalThis.crypto.getRandomValues(new Uint8Array(12)), (x) => x.toString(16).padStart(2, '0')).join('')
 }
 
 /**

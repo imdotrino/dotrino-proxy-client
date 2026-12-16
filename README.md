@@ -106,6 +106,7 @@ que lo sellado.
 | Camino | Parte | Tope del mensaje entero |
 |---|---|---|
 | por token, canal directo (WebRTC directo, por el TURN del perfil, o Bluetooth) | 40 KB de JSON (libwebrtc rechaza > 64 KiB), esperando a que el búfer del canal baje | **sin tope** |
+| por el **túnel** del agente (asíncrono; Cloudflare/ngrok, solo Node con remote-agent) | 64 MB por objeto | 2 GB |
 | por el **buzón del perfil** (asíncrono) | — | el mensaje entero, sellado, en el bucket del que envía |
 | por el proxio, en vivo (los dos conectados) | 768 KB de bytes (`PROXY_PART_BYTES`), 512 K caracteres de JSON (`PROXY_PART_CHARS`) | **25 MB** (`RELAY_MAX_BYTES`, `RELAY_MAX_CHARS`) |
 | por el proxio, esperando en la cola (el otro desconectado) | lo mismo | **8 MB** (`QUEUE_MAX_BYTES`, `QUEUE_MAX_CHARS`) |
@@ -123,10 +124,24 @@ hasta una parte (768 KB) sale ya por el mejor camino que haya. Lo que pasa de ah
    autenticado; se baja y descifra parte a parte. Tope: 2 GB (`mailbox-too-big`). Llega con
    `meta.viaMailbox: true`. Mientras baja emite `incoming` (0.57.0), como las partes, con
    `got`/`of` en bloques de 64 KiB: la app enseña el mismo «recibiendo… %».
-3. Si no hay buzón, va **por el proxio en partes**: hasta 25 MB en vivo, o hasta 8 MB esperando
-   en la cola si el otro está desconectado.
+   **Antes del buzón va el túnel** (0.75.0, dueño 2026-12-15), si el transporte lo da
+   (`transport.tunnel()`: remote-agent con `TUNNEL_PROVIDER` en el cajón): las mismas URLs, servidas
+   por un servidor de esa máquina detrás de Cloudflare o ngrok. Volvió con una condición del dueño:
+   *«solamente si al fallar subiera de escalón y no fallara silenciosamente»*. Por eso:
+   - **Si un almacén falla al subir** (el túnel no abre, el bucket da error), se emite `error` con
+     `type: 'transport_step_failed'` (`step`, `code`, `to`, `id`) y se prueba el siguiente en el mismo
+     envío. No tenerlo configurado (`no-tunnel`, `no-mailbox`) no se avisa: no es un fallo.
+   - **Si quien recibe no puede bajarlo** (túnel caído, URL caducada, contenido malo), emite su
+     `mailbox_failed` y además se lo dice a quien lo mandó: un sobre sellado `__dotrino_mailbox_nack`
+     con el id del mensaje y la instancia (`rid`) que venían en el aviso. Quien lo mandó emite
+     `transport_step_failed` con `remote: true`, salta ese escalón con ese destinatario 10 min y se
+     lo reenvía desde el siguiente. Para eso guarda lo enviado una hora (1 GB entre todo, sale lo más
+     viejo); si ya no lo tiene, `error` con `type: 'send_failed'` y `code: 'mailbox-nack-gone'`.
+3. Si no hay buzón (o fallaron), va **por el proxio en partes**: hasta 25 MB en vivo, o hasta 8 MB
+   esperando en la cola si el otro está desconectado.
 4. Si no cabe, falla con `needs-direct-or-config`, y el mensaje dice que en la misma red
-   (WebRTC directo) sí funciona. Las apps lo traducen.
+   (WebRTC directo) sí funciona, más lo que dijo cada almacén que falló (`causes`). Las apps lo
+   traducen.
 
 Por pubkey (`sendSealed`) se resuelve el camino de **todos** los destinatarios antes de mandar
 nada (`locate(pubkey, { app })` busca al aparato conectado): si a uno no se le puede hacer llegar,
