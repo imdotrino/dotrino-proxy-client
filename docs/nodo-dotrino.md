@@ -76,14 +76,19 @@ proxio. Lo decide `@dotrino/proxy-client`, nunca la app (regla de la escalera).
 El enrutado de quienes se apoyan en él (quién habla con quién y cuánto), nunca el contenido, que
 va sellado de extremo a extremo. La ventana lo dice.
 
-## Decisiones abiertas (del dueño)
+## Decisiones (dueño, 2026-12-16)
 
-1. **Quién admite un nodo en la federación.** Hoy solo federan los de la bóveda de Dotrino.
-   ¿Automático por reputación, o aprobado por Dotrino?
-2. **Qué se limita a quien no colabora**: tamaño, ritmo, cola offline.
-3. **Dónde vive el código**: repo propio (`dotrino-node`) que reúne `dotrino-proxy` y el superpar,
-   o dentro de `dotrino-proxy`.
-4. **Ventana**: iced como la de la bóveda, o página local.
+1. **Quién admite un nodo: el nodo de señalización** de Dotrino. Es quien presenta, así que es
+   quien decide a qué nodos presenta.
+2. **Qué se limita a quien no colabora:**
+   - en la red, **los paquetes a partir de cierto tamaño** (el umbral, por fijar): lo pequeño pasa
+     siempre, para que ninguna app quede inservible sin nodo;
+   - en gridgame, **un límite de crafteo**.
+3. **Repo propio, pilar nuevo**: `dotrino-node`. Reúne el servidor de `dotrino-proxy` y el superpar;
+   no los copia. Este documento se muda allí al crear el repo.
+4. **Ventana en iced**, como la de la bóveda.
+
+Falta fijar: el umbral de tamaño y el límite de crafteo.
 
 ## Fases
 
