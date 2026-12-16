@@ -65,11 +65,28 @@ proxio. Lo decide `@dotrino/proxy-client`, nunca la app (regla de la escalera).
 
 - Lo que se limita a quien no colabora está por decidir (ver abajo). Hoy el proxio no limita por
   usuario.
-- La prueba de colaborar la da el nodo: firma con la cuenta de su dueño «sigo vivo, federado y
-  sirviendo» (con la cadena de selladores, como cualquier firma de la cuenta). El proxio central
-  la comprueba. Sin firma no hay colaboración que creer.
+- La prueba de colaborar la da el nodo: firma con SU llave «sigo vivo y sirviendo», y vale porque
+  la cuenta de su dueño firmó que ese nodo es suyo (abajo). La señalización comprueba las dos.
+  Sin firma no hay colaboración que creer.
 - Regla dura que no se toca: **ninguna app puede exigir un daemon**. El límite de quien no
   colabora tiene que dejar las apps usables sin nodo.
+
+## El nodo no es parte del acta (dueño, 2026-12-16)
+
+Un miembro del acta habla por la cuenta y recibe el cajón `transport` (se envuelve a todos los
+aparatos). Un nodo que reenvía tráfico de otros no debe tener nada de eso: si lo comprometen, se
+pierde el nodo, no un aparato de la cuenta.
+
+- **Llave propia**, generada en su máquina.
+- **La cuenta firma «este nodo es mío»** desde cualquier aparato suyo: una atestación en el
+  registro (como `verify`). Con ella la señalización sabe que la cuenta colabora (sin limitaciones),
+  cualquiera ve de quién es el nodo, y quitar la firma lo desvincula sin tocar el acta.
+- **Identidades de preferencia**: lista local del nodo con los perfiles a los que sirve (o sirve
+  primero): contactos, jugadores. Se edita en la ventana y va firmada por la cuenta, para que
+  nadie la cambie desde fuera.
+- **El túnel se configura en el nodo**, cifrado en su disco; no sale del cajón `transport`.
+- Como no es del acta, la prueba de colaborar la firma el nodo con su llave, y vale porque la
+  cuenta firmó antes que ese nodo es suyo.
 
 ## Qué ve un nodo
 
