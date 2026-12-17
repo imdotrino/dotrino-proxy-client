@@ -38,6 +38,10 @@ export interface WebSocketProxyClientOptions {
    */
   encPubResolver?: (publickey: string) => Promise<string | null> | string | null
   acceptDirectFrom?: (token: string) => boolean
+  /** Este aparato hace de superpar: reenvía lo sellado entre aparatos con los que tiene canal directo (docs/nodo-dotrino.md). */
+  superpeer?: boolean
+  /** Llaves de los superpares en los que me apoyo: lo pequeño a quien no alcanzo directo va por ellos antes que por el proxio. */
+  superpeers?: string[]
   /**
    * The Bluetooth step (docs/bluetooth.md), between direct WebRTC and TURN. `true` looks for
    * BlueZ (Node on Linux); an object is an adapter of your own. Off by default: turning it on

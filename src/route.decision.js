@@ -29,10 +29,11 @@ import { DIRECT_PART_CHARS, DIRECT_PART_BYTES, PROXY_PART_CHARS, PROXY_PART_BYTE
  * @property {Channel} channel        el mejor canal directo abierto con la otra punta (lo elige transport.channel)
  * @property {boolean} peerOnline       la otra punta está conectada (por token siempre)
  * @property {boolean} directArrives    si se espera, se abre un canal directo a tiempo (10 s)
+ * @property {boolean} [superpeer]      tengo canal directo con un superpar en el que me apoyo (docs/nodo-dotrino.md)
  */
 /**
  * @typedef {object} RouteOutcome
- * @property {'socket' | 'rtc-direct' | 'bluetooth' | 'rtc-turn' | 'first-direct' | 'proxy' | 'mailbox' | 'none'} route
+ * @property {'socket' | 'rtc-direct' | 'bluetooth' | 'rtc-turn' | 'first-direct' | 'superpeer' | 'proxy' | 'mailbox' | 'none'} route
  * @property {boolean} parts        sale troceado
  * @property {boolean} waitsDirect  espera a que se abra un canal directo antes de mandar
  * @property {boolean} upgrade      sale ya y abre un canal directo para la próxima, sin esperar
@@ -105,6 +106,10 @@ export function decideRoute (s) {
     // el canal se cae a mitad, el resto va por el proxio solo si el mensaje entero cabe ahí en vivo.
     const parts = s.size !== 'direct-part'
     out = { ...base, route: channel, parts, ifChannelDrops: parts ? (s.size === 'bigger' ? 'error' : 'proxy') : 'n/a' }
+  } else if (!big && s.superpeer && s.size === 'direct-part' && s.addressing === 'pubkey') {
+    // Lo que cabe en una parte de canal directo va por un superpar con el que hay canal, si lo
+    // hay: él lo pasa sin el proxio. Si no puede, contesta al momento y va por el proxio.
+    out = { ...base, route: 'superpeer', upgrade: s.rtcAvailable || s.bleAvailable }
   } else if (!big) {
     // Sale YA por el proxio (por llave queda esperando si no está), y se sube de escalón por debajo.
     out = { ...base, route: 'proxy', upgrade: s.rtcAvailable || s.bleAvailable }
@@ -136,7 +141,7 @@ const route = {
     'sendSealed (by key) and sendSealedTo (by token) to ONE recipient. Every state involved is here, also the ones the code ignores: those show as «any». If the other end is on this machine, the local channel is opened before deciding (_openLocal) and shows as «local socket».'),
   concern: 'transport.route',
   // Cómo se lee el árbol: primero qué canal hay abierto, después el tamaño, y así.
-  order: ['channel', 'size', 'addressing', 'proxyConnected', 'peerOnline', 'directArrives', 'mailbox', 'localAvailable', 'rtcAvailable', 'bleAvailable', 'turnConfigured'],
+  order: ['channel', 'size', 'addressing', 'superpeer', 'proxyConnected', 'peerOnline', 'directArrives', 'mailbox', 'localAvailable', 'rtcAvailable', 'bleAvailable', 'turnConfigured'],
   // Lo que delata que un código elige camino por su cuenta, fuera de esta función.
   signals: [
     { pattern: String.raw`\bnet\.(connect|createConnection|createServer)\(`, why: L('abre un socket local: elige el escalón 1 por su cuenta', 'opens a local socket: picks step 1 on its own') },
@@ -161,14 +166,16 @@ const route = {
       label: L('Qué canal hay abierto', 'Which channel is open'), values: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn', 'none'],
       valueLabels: { socket: L('socket local', 'local socket'), 'rtc-direct': L('WebRTC directo', 'direct WebRTC'), bluetooth: 'Bluetooth', 'rtc-turn': 'WebRTC TURN', none: L('ninguno', 'none') },
     },
+    superpeer: { source: L('opción `superpeers` del cliente + canal directo abierto con uno', '`superpeers` client option + a direct channel open with one'), label: L('Superpar alcanzable', 'Superpeer reachable'), values: [true, false], valueLabels: yesNo },
     peerOnline: { source: L('token = conectado; por llave, locate()', 'token = online; by key, locate()'), label: L('Destinatario conectado', 'Recipient online'), values: [true, false], valueLabels: yesNo },
     directArrives: { from: [{ decision: 'transport.negotiate', output: 'start' }, { decision: 'transport.signal', output: 'delivered' }], source: L('la red; necesita que la señal llegue', 'the network; needs the signal to arrive'), label: L('Esperando, se abre un directo', 'Waiting, a direct one opens'), values: [true, false], valueLabels: yesNo },
   },
   outputs: {
     route: {
       label: L('Camino', 'Route'),
-      values: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn', 'first-direct', 'proxy', 'mailbox', 'none'],
+      values: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn', 'first-direct', 'superpeer', 'proxy', 'mailbox', 'none'],
       valueLabels: {
+        superpeer: L('superpar (si no puede, el proxio)', 'superpeer (if it cannot, the proxy)'),
         socket: L('socket local', 'local socket'), 'rtc-direct': L('WebRTC directo', 'direct WebRTC'), bluetooth: 'Bluetooth', 'rtc-turn': 'WebRTC TURN',
         'first-direct': L('el directo que se abra', 'the direct one that opens'), proxy: L('proxio', 'proxy'),
         mailbox: L('buzón', 'mailbox'), none: L('no sale', 'not sent'),
@@ -188,6 +195,7 @@ const route = {
     { peerOnline: false, channel: ['socket', 'rtc-direct', 'bluetooth', 'rtc-turn'] },
     { localAvailable: false, channel: 'socket' },                  // sin socket local no hay canal local
     { rtcAvailable: false, channel: ['rtc-direct', 'rtc-turn'] },  // sin WebRTC no hay canal WebRTC
+    { rtcAvailable: false, bleAvailable: false, localAvailable: false, superpeer: true },  // al superpar se llega por un canal directo
     { bleAvailable: false, channel: 'bluetooth' },
     { turnConfigured: false, channel: 'rtc-turn' },                // sin TURN no hay canal por TURN
     { directArrives: true, peerOnline: false },

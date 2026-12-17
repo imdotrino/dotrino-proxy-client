@@ -109,7 +109,7 @@ va sellado de extremo a extremo. La ventana lo dice.
 
 ## Fases
 
-1. Superpar en `@dotrino/proxy-client` (Node, con `@dotrino/webrtc`) y elegir nodo en la escalera.
+1. **Hecho (0.78.0):** superpar en `@dotrino/proxy-client` (`superpeer`, `superpeers`, `decideRoute` → `superpeer`, marco firmado por quien manda). Falta que los aparatos sepan qué superpares usar: eso lo da la señalización (fase 3).
 2. Binario con la ventana: túnel y estado.
 3. Federación abierta y la firma de colaboración.
 4. Límites para quien no colabora.

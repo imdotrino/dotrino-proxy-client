@@ -252,6 +252,26 @@ solo y no se reintenta; un fallo de otro tipo (la bóveda apagada, la red) se re
 
 `enableTurn()` y `getTurnCredentials()` (el TURN que daba el proxio) **ya no existen**.
 
+## Superpar (0.78.0+)
+
+Fase 1 del nodo Dotrino ([`docs/nodo-dotrino.md`](docs/nodo-dotrino.md)). Un aparato con
+`superpeer: true` reenvía entre los aparatos con los que tiene canal directo lo que se sellan
+entre sí. Quien se apoya en él lo dice con `superpeers: [llave]` (o `setSuperpeers([...])`).
+
+```js
+const node = new WebSocketProxyClient({ url, superpeer: true })      // el nodo
+const app = new WebSocketProxyClient({ url, superpeers: [nodePub] }) // quien se apoya en él
+```
+
+- Lo pequeño (una parte de canal directo, ≤ 48 KB) por llave, a quien no alcanzo directo, va
+  por el superpar si tengo canal con él (`decideRoute` → `superpeer`). Si el superpar no tiene
+  canal con el destinatario, contesta al momento y sale por el proxio (`transport_step_failed`
+  con `step: 'superpeer'`).
+- El sobre va sellado para el destinatario: el superpar no lo abre. El marco lo **firma quien
+  manda** y el destinatario lo comprueba; llega con `meta.via === 'superpeer'` y
+  `meta.fromPubkey` = quien lo firmó.
+- Hace falta estar identificado (`identifyAs`): con esa llave se firma el marco.
+
 ## Socket local (0.62.0+)
 
 Escalón 1 del transporte: la otra punta está en ESTA máquina. Cada cliente con `local: true` (solo

@@ -12,6 +12,7 @@ import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, isPacked, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
+import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, isRelay, isRelayAck, makeRelay, checkRelay } from './superpeer.js'
 import { CDN_TAG, CDN_MAX_HASHES, CDN_RELAY_MAX_BYTES, wireHash, cdnHashes, recipientKey, wrapKeyOf, sealedFor } from './cdn.js'
 
 /**
@@ -409,6 +410,18 @@ export class WebSocketProxyClient {
     // adaptador propio. Encenderlo hace que el aparato anuncie que está ahí, y eso no lo
     // decide un script cualquiera que importe el pilar: lo decide quien monta el cliente.
     this._bleOption = options.bluetooth || null
+
+    // EL SUPERPAR (docs/nodo-dotrino.md, fase 1). `superpeer: true`: este aparato reenvía entre los
+    // aparatos con los que tiene canal directo lo que se sellan entre sí. `superpeers`: las llaves
+    // de los superpares en los que me apoyo; lo pequeño a quien no alcanzo directo va por uno de
+    // ellos (si tiene canal con los dos) antes que por el proxio.
+    this._isSuperpeer = !!options.superpeer
+    /** @type {Set<string>} */
+    this._superpeers = new Set(Array.isArray(options.superpeers) ? options.superpeers : [])
+    /** @type {Map<string, (ack: { ok: boolean, code?: string }) => void>} */
+    this._relayWaiting = new Map()
+    /** @type {Map<string, number>} id → cuándo se vio (no se entrega dos veces) */
+    this._relaySeen = new Map()
     this._ble = this._bleOption ? new BluetoothManager({
       getSelfToken: () => this.token,
       signalSend: (to, payload) => this._signalSend(to, payload),
@@ -1301,7 +1314,10 @@ export class WebSocketProxyClient {
     for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar, id })
     if (viaDirect.length === list.length) return
     if (viaDirect.length) return this.sendSealed(list.filter((pk) => !viaDirect.some(([d]) => d === pk)), payload, { peerEncPub, pilar, id, ...opts })
-    await this._sendSealedByPubkey(list, payload, m, { peerEncPub, pilar, ...opts })
+    // La escalera dijo superpar: por él; si no puede, al proxio.
+    const viaSuperpeer = await Promise.all(decided.map((d) => d.r.route === 'superpeer' ? this._sendViaSuperpeer(d.pk, payload, m, { peerEncPub, pilar }) : false))
+    const rest = list.filter((_, i) => !viaSuperpeer[i])
+    if (rest.length) await this._sendSealedByPubkey(rest, payload, m, { peerEncPub, pilar, ...opts })
   }
 
   /**
@@ -1453,7 +1469,15 @@ export class WebSocketProxyClient {
       channel: bestChannel({ socket, rtcChannel: d && !ble && !socket ? (turn ? 'turn' : 'direct') : 'none', ble }),
       peerOnline: !!token,
       directArrives: false,
+      superpeer: !!pubkey && this._superpeerToken(pubkey) != null,
     }
+  }
+
+  /** El token de un superpar con canal directo abierto que me sirve para llegar a `pk` (no él mismo). @param {string} pk */
+  _superpeerToken (pk) {
+    if (!this._superpeers.size || !this._identifyArgs) return null
+    if ([...this._superpeers].some((sp) => samePubkey(sp, pk))) return null
+    return [...this._superpeers].map((sp) => this._directTokenFor(sp, undefined)).find((t) => t && this._directFor(t)) || null
   }
 
   /**
@@ -1866,6 +1890,67 @@ export class WebSocketProxyClient {
     if (this._bySealing(env)) return /** @type {import('./index.js').SealingBridge} */ (this.sealing).open(env, meta)
     if (!this.myEncPrivateKey) throw errorWithCode('no encryption key to open a pilar envelope', 'unsealed')
     return open(env, this.myEncPrivateKey)
+  }
+
+  /** Las llaves de los superpares en los que me apoyo. @param {string[]} list */
+  setSuperpeers (list) {
+    this._superpeers = new Set(Array.isArray(list) ? list.filter((x) => typeof x === 'string' && x) : [])
+  }
+
+  /**
+   * Manda `payload` a `pk` por un superpar con el que tengo canal directo, firmado con mi llave.
+   * true si el superpar lo pasó; false si no hay superpar, no cabe o no pudo (y va al proxio).
+   * @param {string} pk @param {any} payload @param {Measured} m @param {{ peerEncPub?: string, pilar?: boolean }} o
+   * @returns {Promise<boolean>}
+   */
+  async _sendViaSuperpeer (pk, payload, m, { peerEncPub, pilar = false } = {}) {
+    const me = this._identifyArgs
+    if (!me || m.bin || m.len > SUPERPEER_MAX_CHARS) return false
+    const token = this._superpeerToken(pk)
+    if (!token) return false
+    const encPub = peerEncPub || await this.encPubOf(pk).catch(() => null)
+    if (!encPub) return false
+    const env = await this._seal(payload, encPub, pk, pilar)
+    const id = `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+    const frame = await makeRelay({ id, to: pk, from: me.publickey, env, sign: (d) => normalizeSignature(me.sign, d) })
+    /** @type {Promise<{ ok: boolean, code?: string }>} */
+    const acked = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ ok: false, code: 'timeout' }), RELAY_ACK_MS)
+      this._relayWaiting.set(id, (a) => { clearTimeout(timer); resolve(a) })
+    })
+    if (!this._tryDirect(token, JSON.stringify(frame))) { this._relayWaiting.delete(id); return false }
+    const ack = await acked
+    this._relayWaiting.delete(id)
+    if (!ack.ok) this._emit('transport_step_failed', { step: 'superpeer', to: pk, code: ack.code || 'relay-refused' })
+    return ack.ok
+  }
+
+  /**
+   * Un marco de superpar que llega por un canal directo: si es para mí, lo compruebo y lo entrego
+   * como de quien lo firmó; si soy superpar, lo paso a su destinatario si tengo canal con él.
+   * @param {string} from @param {string | null} fromPk @param {any} f
+   */
+  async _onRelay (from, fromPk, f) {
+    const me = this._identifyArgs?.publickey
+    const ack = (/** @type {boolean} */ ok, /** @type {string} */ code = '') => this._tryDirect(from, JSON.stringify({ t: RELAY_ACK_TAG, id: f.id, ok, ...(code ? { code } : {}) }))
+    if (me && samePubkey(f.to, me)) {
+      const now = Date.now()
+      for (const [k, at] of this._relaySeen) if (now - at > RELAY_MAX_AGE_MS) this._relaySeen.delete(k)
+      if (this._relaySeen.has(f.id)) return
+      const r = await checkRelay(f, { me, now, verify: verifyData, same: samePubkey })
+      if (!r.ok) { this._emit('error', { type: 'superpeer', code: `relay-${r.reason}` }); return }
+      this._relaySeen.set(f.id, now)
+      this._deliver('superpeer:' + from, f.env, { via: 'superpeer', fromPubkey: f.from, relayedBy: fromPk })
+      return
+    }
+    if (!this._isSuperpeer) return ack(false, 'not-a-superpeer')
+    // Solo reenvío lo que manda quien está al otro lado del canal: no hago de cadena de nadie.
+    if (!fromPk || !samePubkey(f.from, fromPk)) return ack(false, 'sender-is-not-peer')
+    const wire = JSON.stringify(f)
+    if (wire.length > SUPERPEER_MAX_CHARS + 4096) return ack(false, 'too-big')
+    const to = this._directTokenFor(f.to, undefined)
+    if (!to || !this._tryDirect(to, wire)) return ack(false, 'no-channel-to-recipient')
+    ack(true)
   }
 
   /**
@@ -2343,6 +2428,8 @@ export class WebSocketProxyClient {
    */
   _deliverDirect (from, parsed, meta) {
     const fromPk = this._tokenPubkeys.get(from) || null
+    if (isRelay(parsed)) { this._onRelay(from, fromPk, parsed).catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'relay-failed', error: e })); return }
+    if (isRelayAck(parsed)) { this._relayWaiting.get(parsed.id)?.({ ok: !!parsed.ok, code: parsed.code }); return }
     if (parsed && !(parsed instanceof Uint8Array) && typeof parsed === 'object' && parsed.t === CDN_TAG) {
       this._onCdn(from, fromPk, parsed)
       return
