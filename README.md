@@ -271,6 +271,8 @@ const app = new WebSocketProxyClient({ url, superpeers: [nodePub] }) // quien se
   manda** y el destinatario lo comprueba; llega con `meta.via === 'superpeer'` y
   `meta.fromPubkey` = quien lo firmó.
 - Hace falta estar identificado (`identifyAs`): con esa llave se firma el marco.
+- El canal con cada superpar se abre solo (0.79.0+): cada 30 s, al que no tiene canal directo
+  se le busca por el proxio (`locate`) y se le abre por debajo, sin bloquear.
 
 ## Socket local (0.62.0+)
 

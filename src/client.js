@@ -422,6 +422,9 @@ export class WebSocketProxyClient {
     this._relayWaiting = new Map()
     /** @type {Map<string, number>} id → cuándo se vio (no se entrega dos veces) */
     this._relaySeen = new Map()
+    /** @type {ReturnType<typeof setInterval> | null} */
+    this._superpeerTimer = null
+    this._keepSuperpeersSoon()
     this._ble = this._bleOption ? new BluetoothManager({
       getSelfToken: () => this.token,
       signalSend: (to, payload) => this._signalSend(to, payload),
@@ -866,6 +869,7 @@ export class WebSocketProxyClient {
 
   close () {
     this._closed = true
+    if (this._superpeerTimer) { clearInterval(this._superpeerTimer); this._superpeerTimer = null }
     this._identifyArgs = null
     this.autoReconnect = false
     unregisterTransport(this)
@@ -1895,6 +1899,29 @@ export class WebSocketProxyClient {
   /** Las llaves de los superpares en los que me apoyo. @param {string[]} list */
   setSuperpeers (list) {
     this._superpeers = new Set(Array.isArray(list) ? list.filter((x) => typeof x === 'string' && x) : [])
+    this._keepSuperpeersSoon()
+  }
+
+  /**
+   * EL CANAL CON EL SUPERPAR SE TIENE ABIERTO: sin él no sirve de nada. Cada 30 s, a cada superpar
+   * sin canal directo se le busca por el proxio (`locate`) y se le abre, por debajo y sin bloquear.
+   */
+  _keepSuperpeersSoon () {
+    if (this._superpeerTimer || !this._superpeers.size) return
+    const tick = () => {
+      if (this._closed) return
+      if (!this._superpeers.size) { if (this._superpeerTimer) clearInterval(this._superpeerTimer); this._superpeerTimer = null; return }
+      if (!this.myPublickey || !this._proxyOpen()) return
+      for (const sp of this._superpeers) {
+        if (this._directTokenFor(sp, undefined)) continue
+        this.locate(sp).then((t) => { if (t) this._upgradeDirect([t]) }).catch(() => {})
+      }
+    }
+    const timer = /** @type {any} */ (setInterval(tick, 30_000))
+    timer.unref?.()
+    this._superpeerTimer = timer
+    const first = /** @type {any} */ (setTimeout(tick, 2_000))
+    first.unref?.()
   }
 
   /**
