@@ -113,3 +113,15 @@ va sellado de extremo a extremo. La ventana lo dice.
 2. Binario con la ventana: túnel y estado.
 3. Federación abierta y la firma de colaboración.
 4. Límites para quien no colabora.
+
+
+## Hecho el 2026-12-17
+
+- **Descubrimiento (adelanto de la fase 3):** cada nodo se apunta en el canal público
+  `dotrino-nodes` del proxio; cada aparato lo lee al identificarse y cada 5 min y se apoya en hasta
+  dos (`findNodes`, por defecto sí). Todavía cualquiera puede apuntarse: la admisión con firma es
+  la fase 3.
+- **El «llegó» lo firma el destinatario**, no el nodo. Un nodo que dice «pasado» y tira el mensaje
+  no engaña: sin recibo en 2,5 s sale por el proxio y el nodo no se usa 10 min. Por eso un nodo
+  cualquiera en el canal no puede hacer perder mensajes, solo retrasarlos.
+- Probado contra el proxio real: `npm run smoke:live` en `dotrino-node`.
