@@ -271,6 +271,12 @@ const app = new WebSocketProxyClient({ url, superpeers: [nodePub] }) // quien se
   manda** y el destinatario lo comprueba; llega con `meta.via === 'superpeer'` y
   `meta.fromPubkey` = quien lo firmó.
 - Hace falta estar identificado (`identifyAs`): con esa llave se firma el marco.
+- **Los nodos se encuentran solos (0.80.0+).** Cada superpar se apunta en el canal público
+  `dotrino-nodes` (`NODES_CHANNEL`); cada aparato lo lee al arrancar y cada 5 min y se apoya en
+  hasta dos. `findNodes: false` lo apaga; `superpeers: [...]` a mano también.
+- **El «llegó» lo firma el destinatario (0.80.0+)**, no el nodo. Un nodo que dice «pasado» y lo
+  tira no engaña a nadie: sin recibo en 2,5 s el mensaje sale por el proxio y ese nodo no se usa
+  durante 10 min.
 - El canal con cada superpar se abre solo (0.79.0+): cada 30 s, al que no tiene canal directo
   se le busca por el proxio (`locate`) y se le abre por debajo, sin bloquear.
 

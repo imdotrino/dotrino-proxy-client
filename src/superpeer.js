@@ -7,10 +7,16 @@
 // pero aquí lo diría el superpar, y podría mentir. Por eso A firma el marco con su llave
 // (`{ to, from, id, ts, h }`, `h` = hash del sobre) y B lo comprueba antes de creerlo.
 //
-//   relay:  { t: RELAY_TAG, id, to, from, ts, env, sig }   A → superpar → B
-//   ack:    { t: RELAY_ACK_TAG, id, ok, code? }             superpar → A (¿lo pudo pasar?)
+//   relay:  { t: RELAY_TAG, id, to, from, ts, env, sig }          A → superpar → B
+//   recibo: { t: RELAY_ACK_TAG, id, ok: true, to, from, sig }      B → superpar → A, firmado por B
+//   no:     { t: RELAY_ACK_TAG, id, ok: false, code }              superpar → A
 //
-// Si el superpar no tiene canal con B, contesta `ok: false` al momento y A lo manda por el proxio.
+// El «llegó» lo firma B, no el superpar: un superpar que dijera «pasado» y tirara el mensaje no
+// puede falsificarlo, y A lo manda por el proxio al no recibir el recibo. El «no» del superpar no
+// va firmado porque no hace falta: si miente, el mensaje solo va por el proxio.
+//
+// LOS NODOS SE ENCUENTRAN POR EL PROXIO: cada superpar se apunta en el canal público
+// NODES_CHANNEL, y los aparatos lo leen para saber en qué nodos apoyarse.
 
 import { canonicalStringify } from './canonical.js'
 
@@ -18,8 +24,14 @@ export const RELAY_TAG = '__dotrino_relay'
 export const RELAY_ACK_TAG = '__dotrino_relay_ack'
 /** Lo que reenvía un superpar: una parte de canal directo. Lo grande va por su escalera. */
 export const SUPERPEER_MAX_CHARS = 48 * 1024
-/** Cuánto espera A el acuse antes de mandar por el proxio. */
-export const RELAY_ACK_MS = 1500
+/** Cuánto espera A el recibo de B (dos saltos) antes de mandar por el proxio. */
+export const RELAY_ACK_MS = 2500
+/** El canal público donde se apuntan los nodos. */
+export const NODES_CHANNEL = 'dotrino-nodes'
+/** En cuántos nodos se apoya un aparato a la vez. */
+export const MAX_NODES = 2
+/** Un nodo que no entregó se deja de usar este tiempo. */
+export const NODE_PENALTY_MS = 10 * 60 * 1000
 /** Un marco más viejo que esto no se cree (y los ids vistos se olvidan pasado esto). */
 export const RELAY_MAX_AGE_MS = 2 * 60 * 1000
 
@@ -68,4 +80,22 @@ export async function checkRelay (f, { me, now = Date.now(), verify, same = (a, 
   try { good = await verify(f.from, relaySigned({ ...f, h }), f.sig) } catch (_) { good = false }
   if (!good) return { ok: false, reason: 'bad-signature' }
   return { ok: true }
+}
+
+/** Lo que firma B al recibir. @param {{ id: string, to: string, from: string }} a */
+export const ackSigned = (a) => ({ t: 'relay-ack', id: a.id, to: a.to, from: a.from })
+
+/** @param {{ id: string, to: string, from: string, sign: (data: any) => Promise<string> }} a */
+export async function makeAck ({ id, to, from, sign }) {
+  return { t: RELAY_ACK_TAG, id, ok: true, to, from, sig: await sign(ackSigned({ id, to, from })) }
+}
+
+/**
+ * ¿El recibo lo firmó de verdad el destinatario esperado, para mí?
+ * @param {any} a @param {{ id: string, me: string, recipient: string, verify: (pub: string, data: any, sig: string) => Promise<boolean>, same?: (a: string, b: string) => boolean }} o
+ */
+export async function checkAck (a, { id, me, recipient, verify, same = (x, y) => x === y }) {
+  if (!isRelayAck(a) || a.ok !== true || a.id !== id || typeof a.sig !== 'string' || typeof a.to !== 'string' || typeof a.from !== 'string') return false
+  if (!same(a.to, me) || !same(a.from, recipient)) return false
+  try { return await verify(recipient, ackSigned(a), a.sig) } catch (_) { return false }
 }

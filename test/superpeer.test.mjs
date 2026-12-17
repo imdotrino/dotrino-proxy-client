@@ -98,3 +98,34 @@ test('la escalera: superpar solo para lo pequeño por llave, sin canal directo',
   assert.equal(decideRoute({ ...base, addressing: 'token', peerOnline: true }).route, 'proxy', 'por token no')
   assert.equal(decideRoute({ ...base, channel: 'rtc-direct', peerOnline: true }).route, 'rtc-direct', 'con canal directo, directo')
 })
+
+test('un nodo que dice «pasado» y lo tira: sin recibo de B, va por el proxio y el nodo se castiga', async () => {
+  const { C, ids, viaProxy } = await mesh()
+  // N tira lo que tendría que pasar a B y le contesta a A un «ok» sin firma.
+  C.N._onRelay = async (from, _pk, f) => { C.N._tryDirect(from, JSON.stringify({ t: '__dotrino_relay_ack', id: f.id, ok: true })) }
+  const t0 = Date.now()
+  await C.A.sendSealed([ids.B.pub], { hola: 'B' }, { peerEncPub: 'enc' })
+  assert.equal(viaProxy.filter((x) => x.env.to_publickey).length, 1, 'fue por el proxio')
+  assert.ok(Date.now() - t0 >= 2000, 'esperó el recibo')
+  assert.ok((C.A._nodePenalty.get(ids.N.pub) || 0) > Date.now(), 'el nodo queda castigado')
+})
+
+test('los nodos se encuentran solos en el canal público, hasta dos y sin los castigados', async () => {
+  const { WebSocketProxyClient: W } = await import('../src/client.js')
+  const me = await keys(); const n1 = await keys(); const n2 = await keys(); const n3 = await keys()
+  const c = new W({ url: 'ws://x', autoReconnect: false })
+  assert.equal(c._findNodes, true, 'por defecto busca')
+  c._proxyOpen = () => true
+  c._identifyArgs = { publickey: me.pub, sign: me.sign }
+  Object.defineProperty(c, 'myPublickey', { get: () => me.pub })
+  const asked = []
+  c.listChannel = async (ch) => { asked.push(ch); return ['t1', 't2', 't3'] }
+  const greeted = new Set()
+  c.helloTo = (ts) => { for (const t of [ts].flat()) { const k = { t1: n1, t2: n2, t3: n3 }[t]; if (k && !greeted.has(t) && greeted.add(t)) c._onHello(t, { publickey: k.pub, speaks: [], app: 'dotrino-node' }) } }
+  c._nodePenalty.set(n1.pub, Date.now() + 60_000)
+  await c._findNodesNow()
+  assert.deepEqual(asked, ['dotrino-nodes'])
+  assert.deepEqual([...c._superpeers], [n2.pub, n3.pub])
+  c.close()
+  assert.equal(new W({ url: 'ws://x', autoReconnect: false, superpeers: [] })._findNodes, false, 'lista a mano: no busca')
+})

@@ -12,7 +12,7 @@ import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, isPacked, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
-import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, isRelay, isRelayAck, makeRelay, checkRelay } from './superpeer.js'
+import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, NODES_CHANNEL, MAX_NODES, NODE_PENALTY_MS, isRelay, isRelayAck, makeRelay, checkRelay, makeAck, checkAck } from './superpeer.js'
 import { CDN_TAG, CDN_MAX_HASHES, CDN_RELAY_MAX_BYTES, wireHash, cdnHashes, recipientKey, wrapKeyOf, sealedFor } from './cdn.js'
 
 /**
@@ -418,12 +418,18 @@ export class WebSocketProxyClient {
     this._isSuperpeer = !!options.superpeer
     /** @type {Set<string>} */
     this._superpeers = new Set(Array.isArray(options.superpeers) ? options.superpeers : [])
+    // Sin lista a mano, los nodos se buscan solos en el canal público (`findNodes: false` lo apaga).
+    this._findNodes = !this._isSuperpeer && !Array.isArray(options.superpeers) && options.findNodes !== false
+    /** @type {Map<string, number>} llave del nodo → hasta cuándo no se usa (no entregó) */
+    this._nodePenalty = new Map()
     /** @type {Map<string, (ack: { ok: boolean, code?: string }) => void>} */
     this._relayWaiting = new Map()
     /** @type {Map<string, number>} id → cuándo se vio (no se entrega dos veces) */
     this._relaySeen = new Map()
     /** @type {ReturnType<typeof setInterval> | null} */
     this._superpeerTimer = null
+    /** @type {string | null} con qué token se apuntó este nodo en el canal de nodos */
+    this._nodesPublishedAs = null
     this._keepSuperpeersSoon()
     this._ble = this._bleOption ? new BluetoothManager({
       getSelfToken: () => this.token,
@@ -1899,6 +1905,7 @@ export class WebSocketProxyClient {
   /** Las llaves de los superpares en los que me apoyo. @param {string[]} list */
   setSuperpeers (list) {
     this._superpeers = new Set(Array.isArray(list) ? list.filter((x) => typeof x === 'string' && x) : [])
+    this._findNodes = false   // una lista a mano manda sobre la búsqueda
     this._keepSuperpeersSoon()
   }
 
@@ -1907,11 +1914,24 @@ export class WebSocketProxyClient {
    * sin canal directo se le busca por el proxio (`locate`) y se le abre, por debajo y sin bloquear.
    */
   _keepSuperpeersSoon () {
-    if (this._superpeerTimer || !this._superpeers.size) return
-    const tick = () => {
+    if (this._superpeerTimer || (!this._superpeers.size && !this._findNodes && !this._isSuperpeer)) return
+    let n = 0
+    const tick = async () => {
       if (this._closed) return
-      if (!this._superpeers.size) { if (this._superpeerTimer) clearInterval(this._superpeerTimer); this._superpeerTimer = null; return }
+      if (!this._superpeers.size && !this._findNodes && !this._isSuperpeer) { if (this._superpeerTimer) clearInterval(this._superpeerTimer); this._superpeerTimer = null; return }
       if (!this.myPublickey || !this._proxyOpen()) return
+      // Un nodo se apunta en el canal de nodos (los canales caducan a los 20 min: cada 5 min, y al
+      // reconectar porque el token cambia).
+      if (this._isSuperpeer) {
+        if (n % 10 === 0 || this._nodesPublishedAs !== this.token) {
+          this._nodesPublishedAs = this.token
+          await this.publish(NODES_CHANNEL).catch((e) => { this._nodesPublishedAs = null; this._emit('error', { type: 'superpeer', code: codeOf(e) || 'publish-failed', error: e }) })
+        }
+        n++
+        return
+      }
+      // La lista de nodos cambia poco: se lee al arrancar y cada 5 min (no más: lo pide cada aparato).
+      if (this._findNodes && n++ % 10 === 0) await this._findNodesNow().catch(() => {})
       for (const sp of this._superpeers) {
         if (this._directTokenFor(sp, undefined)) continue
         this.locate(sp).then((t) => { if (t) this._upgradeDirect([t]) }).catch(() => {})
@@ -1943,12 +1963,20 @@ export class WebSocketProxyClient {
     /** @type {Promise<{ ok: boolean, code?: string }>} */
     const acked = new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ ok: false, code: 'timeout' }), RELAY_ACK_MS)
-      this._relayWaiting.set(id, (a) => { clearTimeout(timer); resolve(a) })
+      this._relayWaiting.set(id, async (a) => {
+        // «Llegó» solo vale firmado por el destinatario; «no» del nodo vale tal cual.
+        if (a.ok && !(await checkAck(a, { id, me: me.publickey, recipient: pk, verify: verifyData, same: samePubkey }))) return
+        clearTimeout(timer); resolve({ ok: !!a.ok, code: a.code })
+      })
     })
     if (!this._tryDirect(token, JSON.stringify(frame))) { this._relayWaiting.delete(id); return false }
     const ack = await acked
     this._relayWaiting.delete(id)
-    if (!ack.ok) this._emit('transport_step_failed', { step: 'superpeer', to: pk, code: ack.code || 'relay-refused' })
+    if (!ack.ok) {
+      this._emit('transport_step_failed', { step: 'superpeer', to: pk, code: ack.code || 'relay-refused' })
+      // Sin recibo, el nodo no entregó: se deja de usar un rato y se busca otro.
+      if (ack.code === 'timeout') { const node = this._tokenPubkeys.get(token); if (node) this._penalizeNode(node) }
+    }
     return ack.ok
   }
 
@@ -1967,6 +1995,8 @@ export class WebSocketProxyClient {
       const r = await checkRelay(f, { me, now, verify: verifyData, same: samePubkey })
       if (!r.ok) { this._emit('error', { type: 'superpeer', code: `relay-${r.reason}` }); return }
       this._relaySeen.set(f.id, now)
+      const me2 = this._identifyArgs
+      if (me2) this._tryDirect(from, JSON.stringify(await makeAck({ id: f.id, to: f.from, from: me2.publickey, sign: (d) => normalizeSignature(me2.sign, d) })))
       this._deliver('superpeer:' + from, f.env, { via: 'superpeer', fromPubkey: f.from, relayedBy: fromPk })
       return
     }
@@ -1977,7 +2007,51 @@ export class WebSocketProxyClient {
     if (wire.length > SUPERPEER_MAX_CHARS + 4096) return ack(false, 'too-big')
     const to = this._directTokenFor(f.to, undefined)
     if (!to || !this._tryDirect(to, wire)) return ack(false, 'no-channel-to-recipient')
-    ack(true)
+    // El «llegó» lo manda el destinatario, firmado: lo paso cuando vuelva (`_onRelayAck`).
+  }
+
+  /**
+   * Un recibo o un «no». Si es para mí, lo espera `_sendViaSuperpeer`. Si soy superpar y es un
+   * recibo firmado para otro, se lo paso: solo de quien lo firma, para no hacer de cadena de nadie.
+   * @param {string} from @param {string | null} fromPk @param {any} a
+   */
+  _onRelayAck (from, fromPk, a) {
+    const me = this._identifyArgs?.publickey
+    if (this._isSuperpeer && typeof a.to === 'string' && !(me && samePubkey(a.to, me))) {
+      if (!fromPk || typeof a.from !== 'string' || !samePubkey(a.from, fromPk)) return
+      const to = this._directTokenFor(a.to, undefined)
+      if (to) this._tryDirect(to, JSON.stringify(a))
+      return
+    }
+    this._relayWaiting.get(a.id)?.(a)
+  }
+
+  /** @param {string} node */
+  _penalizeNode (node) {
+    this._nodePenalty.set(node, Date.now() + NODE_PENALTY_MS)
+    if (this._findNodes) for (const sp of [...this._superpeers]) if (samePubkey(sp, node)) this._superpeers.delete(sp)
+  }
+
+  /**
+   * LOS NODOS SE BUSCAN SOLOS: se lee el canal público de nodos, se saluda a los que no se conocen
+   * (el saludo dice su llave) y se eligen hasta MAX_NODES que no hayan fallado hace poco.
+   */
+  async _findNodesNow () {
+    if (!this._findNodes || !this.myPublickey || !this._proxyOpen()) return
+    /** @type {string[]} */
+    let tokens = []
+    try { tokens = await this.listChannel(NODES_CHANNEL) } catch (_) { return }
+    const unknown = tokens.filter((t) => t !== this.token && !this._tokenPubkeys.has(t))
+    if (unknown.length) { this.helloTo(unknown); await new Promise((r) => setTimeout(r, 1500)) }
+    const now = Date.now()
+    const keep = [...this._superpeers].filter((sp) => (this._nodePenalty.get(sp) || 0) < now)
+    for (const t of tokens) {
+      if (keep.length >= MAX_NODES) break
+      const pk = this._tokenPubkeys.get(t)
+      if (!pk || (this._nodePenalty.get(pk) || 0) >= now || keep.some((k) => samePubkey(k, pk)) || samePubkey(pk, this.myPublickey)) continue
+      keep.push(pk)
+    }
+    this._superpeers = new Set(keep)
   }
 
   /**
@@ -2456,7 +2530,7 @@ export class WebSocketProxyClient {
   _deliverDirect (from, parsed, meta) {
     const fromPk = this._tokenPubkeys.get(from) || null
     if (isRelay(parsed)) { this._onRelay(from, fromPk, parsed).catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'relay-failed', error: e })); return }
-    if (isRelayAck(parsed)) { this._relayWaiting.get(parsed.id)?.({ ok: !!parsed.ok, code: parsed.code }); return }
+    if (isRelayAck(parsed)) { this._onRelayAck(from, fromPk, parsed); return }
     if (parsed && !(parsed instanceof Uint8Array) && typeof parsed === 'object' && parsed.t === CDN_TAG) {
       this._onCdn(from, fromPk, parsed)
       return

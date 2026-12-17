@@ -42,6 +42,8 @@ export interface WebSocketProxyClientOptions {
   superpeer?: boolean
   /** Llaves de los superpares en los que me apoyo: lo pequeño a quien no alcanzo directo va por ellos antes que por el proxio. */
   superpeers?: string[]
+  /** Buscar los nodos solos en el canal público de nodos. Por defecto sí, salvo con `superpeers` a mano o siendo nodo. */
+  findNodes?: boolean
   /**
    * The Bluetooth step (docs/bluetooth.md), between direct WebRTC and TURN. `true` looks for
    * BlueZ (Node on Linux); an object is an adapter of your own. Off by default: turning it on
@@ -493,6 +495,8 @@ export class WebSocketProxyClient {
   identifyAs (args: { publickey: string; sign: (data: any) => Promise<any>; cert?: any; acta?: any }): Promise<{ publickey: string; queued_delivered: number }>
   /** The profile's transport, when it arrives after the client (asks for TURN right away if identified). */
   setTransport (transport: ProfileTransport | null): void
+  /** Las llaves de los superpares en los que me apoyo. */
+  setSuperpeers (list: string[]): void
   /** Consultar la config de Web Push del proxy. */
   getPushConfig (): Promise<PushConfig>
   /** Activar Web Push: registra el SW, crea la subscription y la registra (firmada) en el proxy. */
