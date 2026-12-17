@@ -430,7 +430,6 @@ export class WebSocketProxyClient {
     this._superpeerTimer = null
     /** @type {string | null} con qué token se apuntó este nodo en el canal de nodos */
     this._nodesPublishedAs = null
-    this._keepSuperpeersSoon()
     this._ble = this._bleOption ? new BluetoothManager({
       getSelfToken: () => this.token,
       signalSend: (to, payload) => this._signalSend(to, payload),
@@ -2815,6 +2814,9 @@ export class WebSocketProxyClient {
     this._identifying = entry
     // Un fallo no se reutiliza: el siguiente intento firma otra vez.
     promise.catch(() => { if (this._identifying === entry) this._identifying = null })
+    // Los nodos (buscarlos, o apuntarse siendo uno) empiezan cuando hay identidad: antes no hay
+    // con qué firmar ni a quién saludar.
+    promise.then(() => this._keepSuperpeersSoon(), () => {})
     return promise
   }
 
