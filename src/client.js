@@ -12,7 +12,7 @@ import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, isPacked, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
-import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, NODES_CHANNEL, MAX_NODES, NODE_PENALTY_MS, isRelay, isRelayAck, makeRelay, checkRelay, makeAck, checkAck } from './superpeer.js'
+import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, NODES_CHANNEL, MAX_NODES, NODE_PENALTY_MS, NODE_CLAIM_REQ_TAG, NODE_CLAIM_TAG, checkNodeClaim, isRelay, isRelayAck, makeRelay, checkRelay, makeAck, checkAck } from './superpeer.js'
 import { CDN_TAG, CDN_MAX_HASHES, CDN_RELAY_MAX_BYTES, wireHash, cdnHashes, recipientKey, wrapKeyOf, sealedFor } from './cdn.js'
 
 /**
@@ -422,6 +422,14 @@ export class WebSocketProxyClient {
     this._findNodes = !this._isSuperpeer && !Array.isArray(options.superpeers) && options.findNodes !== false
     /** @type {Map<string, number>} llave del nodo → hasta cuándo no se usa (no entregó) */
     this._nodePenalty = new Map()
+    /** @type {string[]} nodos del canal, aún sin comprobar quién los firma */
+    this._nodeCandidates = []
+    /** @type {Map<string, { profileId: string, exp: number }>} nodo → la cuenta que lo firmó */
+    this._nodeVerified = new Map()
+    /** @type {Map<string, number>} nodo → cuándo se le pidió su firma */
+    this._nodeClaimAsked = new Map()
+    /** El «es mío» de este nodo, firmado por la cuenta de su dueño (solo si `superpeer`). */
+    this._nodeClaim = options.nodeClaim || null
     /** @type {Map<string, (ack: { ok: boolean, code?: string }) => void>} */
     this._relayWaiting = new Map()
     /** @type {Map<string, number>} id → cuándo se vio (no se entrega dos veces) */
@@ -1901,6 +1909,9 @@ export class WebSocketProxyClient {
     return open(env, this.myEncPrivateKey)
   }
 
+  /** El «es mío» de este nodo (lo pide quien se apoya en él). @param {any} claim */
+  setNodeClaim (claim) { this._nodeClaim = claim || null }
+
   /** Las llaves de los superpares en los que me apoyo. @param {string[]} list */
   setSuperpeers (list) {
     this._superpeers = new Set(Array.isArray(list) ? list.filter((x) => typeof x === 'string' && x) : [])
@@ -1931,9 +1942,15 @@ export class WebSocketProxyClient {
       }
       // La lista de nodos cambia poco: se lee al arrancar y cada 5 min (no más: lo pide cada aparato).
       if (this._findNodes && n++ % 10 === 0) await this._findNodesNow().catch(() => {})
-      for (const sp of this._superpeers) {
-        if (this._directTokenFor(sp, undefined)) continue
-        this.locate(sp).then((t) => { if (t) this._upgradeDirect([t]) }).catch(() => {})
+      const now = Date.now()
+      for (const sp of new Set([...this._superpeers, ...this._nodeCandidates])) {
+        const t = this._directTokenFor(sp, undefined)
+        if (!t) { this.locate(sp).then((tok) => { if (tok) this._upgradeDirect([tok]) }).catch(() => {}); continue }
+        // A un candidato con canal se le pide su firma (y cada 5 min, hasta que la dé).
+        if (this._findNodes && !this._nodeVerified.has(sp) && now - (this._nodeClaimAsked.get(sp) || 0) > 5 * 60_000) {
+          this._nodeClaimAsked.set(sp, now)
+          this._tryDirect(t, JSON.stringify({ t: NODE_CLAIM_REQ_TAG }))
+        }
       }
     }
     const timer = /** @type {any} */ (setInterval(tick, 30_000))
@@ -2043,14 +2060,39 @@ export class WebSocketProxyClient {
     const unknown = tokens.filter((t) => t !== this.token && !this._tokenPubkeys.has(t))
     if (unknown.length) { this.helloTo(unknown); await new Promise((r) => setTimeout(r, 1500)) }
     const now = Date.now()
-    const keep = [...this._superpeers].filter((sp) => (this._nodePenalty.get(sp) || 0) < now)
+    /** @type {string[]} */
+    const found = []
     for (const t of tokens) {
-      if (keep.length >= MAX_NODES) break
       const pk = this._tokenPubkeys.get(t)
-      if (!pk || (this._nodePenalty.get(pk) || 0) >= now || keep.some((k) => samePubkey(k, pk)) || samePubkey(pk, this.myPublickey)) continue
-      keep.push(pk)
+      if (!pk || samePubkey(pk, this.myPublickey) || found.some((k) => samePubkey(k, pk))) continue
+      found.push(pk)
     }
-    this._superpeers = new Set(keep)
+    // Un nodo solo se usa cuando se comprobó que lo firmó una cuenta (`_onNodeClaim`). Aquí se
+    // eligen los candidatos (los que no fallaron hace poco), y el temporizador les abre canal y
+    // les pide su firma.
+    this._nodeCandidates = found.filter((pk) => (this._nodePenalty.get(pk) || 0) < now).slice(0, MAX_NODES * 2)
+    this._superpeers = new Set([...this._superpeers].filter((sp) => (this._nodePenalty.get(sp) || 0) < now && (this._nodeVerified.get(sp)?.exp || 0) > now))
+  }
+
+  /**
+   * La firma de un nodo, que llegó por su canal directo: si una cuenta dice que es suyo, se usa.
+   * @param {string} fromPk @param {any} claim
+   */
+  async _onNodeClaim (fromPk, claim) {
+    if (!this._findNodes || !this._nodeCandidates.some((c) => samePubkey(c, fromPk))) return
+    /** @type {any} */
+    let lib
+    try {
+      // @ts-expect-error -- `@dotrino/identity/assertion` es dependencia par del pilar, como `content`.
+      lib = await import('@dotrino/identity/assertion')
+    } catch (e) {
+      this._emit('error', { type: 'superpeer', code: 'no-identity-assertion', error: e })
+      return
+    }
+    const ok = await checkNodeClaim(claim, fromPk, { verifySignedFor: lib.verifySignedFor, same: samePubkey })
+    if (!ok) { this._emit('error', { type: 'superpeer', code: 'node-claim-invalid' }); this._penalizeNode(fromPk); return }
+    this._nodeVerified.set(fromPk, ok)
+    if (this._superpeers.size < MAX_NODES && ![...this._superpeers].some((sp) => samePubkey(sp, fromPk))) this._superpeers.add(fromPk)
   }
 
   /**
@@ -2530,6 +2572,14 @@ export class WebSocketProxyClient {
     const fromPk = this._tokenPubkeys.get(from) || null
     if (isRelay(parsed)) { this._onRelay(from, fromPk, parsed).catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'relay-failed', error: e })); return }
     if (isRelayAck(parsed)) { this._onRelayAck(from, fromPk, parsed); return }
+    if (parsed && typeof parsed === 'object' && parsed.t === NODE_CLAIM_REQ_TAG) {
+      if (this._isSuperpeer && this._nodeClaim) this._tryDirect(from, JSON.stringify({ t: NODE_CLAIM_TAG, claim: this._nodeClaim }))
+      return
+    }
+    if (parsed && typeof parsed === 'object' && parsed.t === NODE_CLAIM_TAG) {
+      if (fromPk) this._onNodeClaim(fromPk, parsed.claim).catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'node-claim-failed', error: e }))
+      return
+    }
     if (parsed && !(parsed instanceof Uint8Array) && typeof parsed === 'object' && parsed.t === CDN_TAG) {
       this._onCdn(from, fromPk, parsed)
       return

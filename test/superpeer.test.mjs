@@ -125,7 +125,26 @@ test('los nodos se encuentran solos en el canal público, hasta dos y sin los ca
   c._nodePenalty.set(n1.pub, Date.now() + 60_000)
   await c._findNodesNow()
   assert.deepEqual(asked, ['dotrino-nodes'])
-  assert.deepEqual([...c._superpeers], [n2.pub, n3.pub])
+  assert.deepEqual(c._nodeCandidates, [n2.pub, n3.pub], 'candidatos, sin el castigado')
+  assert.equal(c._superpeers.size, 0, 'ninguno se usa sin firma de una cuenta')
+  // Una firma que no vale: el nodo queda castigado y no se usa.
+  await c._onNodeClaim(n2.pub, { body: { aud: 'dotrino-node', node: n3.pub }, signature: 'x', publickey: 'y', chain: [] })
+  assert.equal(c._superpeers.size, 0)
+  assert.ok((c._nodePenalty.get(n2.pub) || 0) > Date.now())
   c.close()
   assert.equal(new W({ url: 'ws://x', autoReconnect: false, superpeers: [] })._findNodes, false, 'lista a mano: no busca')
+})
+
+test('«este nodo es mío»: vale si lo firma una cuenta y es para ESE nodo', async () => {
+  const { checkNodeClaim } = await import('../src/superpeer.js')
+  const same = (a, b) => a === b
+  const claim = { body: { aud: 'dotrino-node', node: 'N1', exp: Date.now() + 1000 }, signature: 's', publickey: 'p', chain: [{}] }
+  const yes = async () => ({ ok: true, profileId: 'AB12' })
+  const no = async () => ({ ok: false })
+  assert.equal((await checkNodeClaim(claim, 'N1', { verifySignedFor: yes, same }))?.profileId, 'AB12')
+  assert.equal(await checkNodeClaim(claim, 'N2', { verifySignedFor: yes, same }), null, 'firmado para otro nodo')
+  assert.equal(await checkNodeClaim(claim, 'N1', { verifySignedFor: no, same }), null, 'firma que no vale')
+  let seen = null
+  await checkNodeClaim(claim, 'N1', { verifySignedFor: async (a) => { seen = a; return { ok: true, profileId: 'x' } }, same })
+  assert.equal(seen.audience, 'dotrino-node')
 })

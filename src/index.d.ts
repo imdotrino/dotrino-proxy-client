@@ -44,6 +44,8 @@ export interface WebSocketProxyClientOptions {
   superpeers?: string[]
   /** Buscar los nodos solos en el canal público de nodos. Por defecto sí, salvo con `superpeers` a mano o siendo nodo. */
   findNodes?: boolean
+  /** Siendo nodo: el «este nodo es mío» firmado por la cuenta del dueño (`signedFor`, aud `dotrino-node`). Sin él, las apps no usan el nodo. */
+  nodeClaim?: any
   /**
    * The Bluetooth step (docs/bluetooth.md), between direct WebRTC and TURN. `true` looks for
    * BlueZ (Node on Linux); an object is an adapter of your own. Off by default: turning it on
@@ -497,6 +499,8 @@ export class WebSocketProxyClient {
   setTransport (transport: ProfileTransport | null): void
   /** Las llaves de los superpares en los que me apoyo. */
   setSuperpeers (list: string[]): void
+  /** Siendo nodo: el «es mío» firmado por la cuenta del dueño. */
+  setNodeClaim (claim: any): void
   /** Consultar la config de Web Push del proxy. */
   getPushConfig (): Promise<PushConfig>
   /** Activar Web Push: registra el SW, crea la subscription y la registra (firmada) en el proxy. */

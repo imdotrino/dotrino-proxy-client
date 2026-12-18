@@ -30,6 +30,10 @@ export const RELAY_ACK_MS = 2500
 export const NODES_CHANNEL = 'dotrino-nodes'
 /** En cuántos nodos se apoya un aparato a la vez. */
 export const MAX_NODES = 2
+/** Lo que firma la cuenta del dueño de un nodo: «este nodo es mío» (`signedFor`, aud). */
+export const NODE_CLAIM_AUD = 'dotrino-node'
+export const NODE_CLAIM_REQ_TAG = '__dotrino_node_claim_req'
+export const NODE_CLAIM_TAG = '__dotrino_node_claim'
 /** Un nodo que no entregó se deja de usar este tiempo. */
 export const NODE_PENALTY_MS = 10 * 60 * 1000
 /** Un marco más viejo que esto no se cree (y los ids vistos se olvidan pasado esto). */
@@ -98,4 +102,20 @@ export async function checkAck (a, { id, me, recipient, verify, same = (x, y) =>
   if (!isRelayAck(a) || a.ok !== true || a.id !== id || typeof a.sig !== 'string' || typeof a.to !== 'string' || typeof a.from !== 'string') return false
   if (!same(a.to, me) || !same(a.from, recipient)) return false
   try { return await verify(recipient, ackSigned(a), a.sig) } catch (_) { return false }
+}
+
+/**
+ * ¿Este «es mío» vale para ESTE nodo? Lo firma una cuenta (cadena de selladores) con
+ * `aud: NODE_CLAIM_AUD` y `node` = la llave del nodo. Cualquier cuenta vale (dueño, 2026-12-17):
+ * lo que se quita son los nodos anónimos. Devuelve la cuenta, o null.
+ * @param {any} claim @param {string} node
+ * @param {{ verifySignedFor: (a: any) => Promise<{ ok: boolean, profileId?: string }>, same: (a: string, b: string) => boolean, now?: number }} o
+ * @returns {Promise<{ profileId: string, exp: number } | null>}
+ */
+export async function checkNodeClaim (claim, node, { verifySignedFor, same, now = Date.now() }) {
+  const b = claim?.body
+  if (!b || typeof b.node !== 'string' || !same(b.node, node)) return null
+  const r = await verifySignedFor({ data: b, signature: claim.signature, publickey: claim.publickey, chain: claim.chain, audience: NODE_CLAIM_AUD, now })
+  if (!r.ok || !r.profileId) return null
+  return { profileId: r.profileId, exp: Number.isFinite(b.exp) ? b.exp : now + 24 * 60 * 60 * 1000 }
 }

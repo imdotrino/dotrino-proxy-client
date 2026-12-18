@@ -274,6 +274,12 @@ const app = new WebSocketProxyClient({ url, superpeers: [nodePub] }) // quien se
 - **Los nodos se encuentran solos (0.80.1+).** Cada superpar se apunta en el canal público
   `dotrino-nodes` (`NODES_CHANNEL`); cada aparato lo lee al arrancar y cada 5 min y se apoya en
   hasta dos. `findNodes: false` lo apaga; `superpeers: [...]` a mano también.
+- **Solo nodos firmados por una cuenta (0.81.0+).** Un nodo del canal se usa cuando prueba,
+  por su canal directo, que una cuenta firmó «este nodo es mío» (`signedFor`, `aud:
+  'dotrino-node'`, `node` = su llave). Cualquier cuenta vale: lo que se quita son los nodos
+  anónimos. El nodo lo lleva en `nodeClaim` / `setNodeClaim`. Lo comprueba
+  `@dotrino/identity/assertion` (dependencia par, cargada al usarse). Una lista `superpeers` a
+  mano no pide firma.
 - **El «llegó» lo firma el destinatario (0.80.1+)**, no el nodo. Un nodo que dice «pasado» y lo
   tira no engaña a nadie: sin recibo en 2,5 s el mensaje sale por el proxio y ese nodo no se usa
   durante 10 min.
