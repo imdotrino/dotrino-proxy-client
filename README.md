@@ -182,8 +182,14 @@ avisan cuando cambia.
 
 - Cada parte va sellada por su cuenta: el proxio no ve que es una parte ni de qué mensaje.
 - Se rearman agrupando por la llave que selló, en cualquier orden.
-- Una parte con forma mala emite `error` `bad-part`. Un mensaje al que le falta una parte cinco
-  minutos emite `error` `parts-incomplete`: con ella se pierde el mensaje entero, y eso se dice.
+- La integridad la da el sello: cada parte va cifrada con autenticación y su número va dentro. Una
+  parte cambiada no abre, y una de otro mensaje no encaja.
+- Una parte con forma mala emite `error` `bad-part`.
+- **Si dejan de llegar partes, se piden (0.82.0).** A los 30 s sin una parte nueva, quien rearma le
+  pide a quien las selló las que faltan (`__dotrino_parts_ask`, sellado), y `incoming` lo dice con
+  `asking` (1 a 3). Quien mandó guarda una hora lo enviado en partes (hasta 256 MB) y reenvía esas,
+  solo a quien era el destinatario. Tras tres pedidos sin ninguna nueva, `error` `parts-incomplete`
+  e `incoming` con `failed`: con ella se pierde el mensaje entero, y eso se dice.
 - Una versión anterior del pilar no entiende las partes: un mensaje que antes cabía en una sola
   trama sigue saliendo igual, así que solo lo grande necesita la versión nueva al otro lado.
 

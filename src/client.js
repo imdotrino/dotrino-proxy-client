@@ -9,7 +9,7 @@ import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from
 import { postToMailbox, fetchFromMailbox, isMailboxNotice, isMailboxNack, mailboxMessageId, mailboxTransient, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK, MAILBOX_NACK_TAG, MAILBOX_IDLE_MS } from './mailbox.js'
 import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
 import { decideSignal } from './signal.decision.js'
-import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
+import { splitParts, splitBinParts, isPart, isPartsAsk, readPartsAsk, PARTS_ASK_TAG, SentParts, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, isPacked, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
 import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, NODES_CHANNEL, MAX_NODES, NODE_PENALTY_MS, NODE_CLAIM_REQ_TAG, NODE_CLAIM_TAG, checkNodeClaim, isRelay, isRelayAck, makeRelay, checkRelay, makeAck, checkAck } from './superpeer.js'
@@ -342,8 +342,12 @@ export class WebSocketProxyClient {
         this._incoming.delete(key)
         if (seen) this._emit('incoming', seen.from, { id: info.id, got: info.parts - info.missing, of: info.parts, failed: true, via: seen.meta.via || 'proxy', code: 'parts-incomplete', retrying: false }, seen.meta)
         this._emit('error', { type: 'parts_incomplete', code: 'parts-incomplete', id: info.id, parts: info.parts, missing: info.missing })
-      }
+      },
+      // DEJARON DE LLEGAR PARTES: se piden las que faltan a quien las selló (dueño, 2026-12-18).
+      onAsk: (info) => { this._askParts(info) }
     })
+    /** Lo enviado en partes, para reenviar las que pidan (parts.js, `PARTS_ASK_TAG`). */
+    this._sentParts = new SentParts()
     // Las CEK de los mensajes con bytes ya abiertas, por su sobre: todas las partes de un
     // mensaje traen la misma, y abrirla es una vuelta a la bóveda. Pocas: un mensaje vivo.
     /** @type {Map<string, Promise<string>>} */
@@ -1346,6 +1350,7 @@ export class WebSocketProxyClient {
     const partSize = m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS
     const pieces = m.len <= partSize ? [m.bin ? m.whole : payload]
       : m.bin ? splitBinParts(m.whole, partSize) : splitParts(m.whole, partSize)
+    if (pieces.length > 1) this._sentParts.keep(/** @type {any} */ (pieces), { bin: m.bin, to: list, pilar, bytes: m.len })
     // Con la llave puesta a mano se respeta tal cual: quien la pasa está diciendo que ya
     // sabe de quién es (se emparejaron), y un sobre vale para todos los destinatarios.
     if (peerEncPub) {
@@ -1432,7 +1437,9 @@ export class WebSocketProxyClient {
     // Y si el canal directo se cae a mitad, el resto va por el proxio en vivo solo si el
     // mensaje entero cabe por ahí; si no, se para y se dice (`direct-lost`).
     const relayFallback = m.len <= relayMax
-    for (const piece of (m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size))) {
+    const split = m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size)
+    if (peerPubkey) this._sentParts.keep(split, { bin: m.bin, to: [peerPubkey], pilar, bytes: m.len })
+    for (const piece of split) {
       const envelope = await sealPiece(piece)
       if (tokens.length === 1 && peerPubkey) await this._sendPiece(tokens[0], envelope, peerPubkey, queueFallback, relayFallback)
       else this.send(tokens, envelope)
@@ -1459,7 +1466,9 @@ export class WebSocketProxyClient {
     const size = viaProxy ? (m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS) : (m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS)
     const queueFallback = m.len <= (m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS)
     const relayFallback = viaProxy || r.ifChannelDrops === 'proxy'
-    for (const piece of (m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size))) {
+    const split = m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size)
+    this._sentParts.keep(split, { bin: m.bin, to: [peerPubkey], pilar, bytes: m.len })
+    for (const piece of split) {
       await this._sendPiece(token, await sealPiece(piece), peerPubkey, queueFallback, relayFallback)
     }
   }
@@ -2438,6 +2447,11 @@ export class WebSocketProxyClient {
       this._fetchMailbox(from, opened, fullMeta).then((ok) => { if (!ok) ack?.keep(); ack?.release() })
       return
     }
+    // «Me faltan estas partes» de quien recibía algo mío en partes. Solo sellado (dice quién).
+    if (isPartsAsk(opened)) {
+      if (fullMeta.sealed) this._onPartsAsk(from, opened, fullMeta)
+      return
+    }
     if (isPart(opened)) {
       // Se agrupa por quien selló: solo esa llave pudo armar cada parte.
       const sender = fullMeta.senderEncPub || fullMeta.fromPubkey || from || ''
@@ -3238,6 +3252,52 @@ export class WebSocketProxyClient {
     this._emit('error', { type: 'transport_step_failed', step, code: nack.code || 'mailbox-failed', to: [pk], id: nack.id, remote: true })
     this._sendViaMailbox([pk], big.payload, big.m, { ...big.opts, id: nack.id }, big.step + 1, { [pk]: token || null })
       .catch((e) => this._emit('error', { type: 'send_failed', id: nack.id, to: pk, code: codeOf(e) || 'send-failed', error: e }))
+  }
+
+  /**
+   * DEJARON DE LLEGAR PARTES (Reassembler `onAsk`): se piden las que faltan a quien las selló, por su
+   * conexión si se sabe y si no por su llave (la cola se lo da al volver). La app lo ve en `incoming`
+   * (`asking`: el pedido que va). Sin saber quién selló no hay a quién pedir: se dice.
+   * @param {{ id: string, sender: string, miss: number[], parts: number, got: number, asks: number }} info
+   */
+  _askParts (info) {
+    const seen = this._incoming.get(`${info.sender}|${info.id}`)
+    const pk = seen?.meta?.sealed ? seen.meta.fromPubkey : undefined
+    if (seen) this._emit('incoming', seen.from, { id: info.id, got: info.got, of: info.parts, via: seen.meta.via || 'proxy', asking: info.asks }, seen.meta)
+    if (!seen || !pk) {
+      this._emit('error', { type: 'parts_ask_failed', id: info.id, code: 'no-sender' })
+      return
+    }
+    const ask = { [PARTS_ASK_TAG]: { id: info.id, miss: info.miss } }
+    const sent = seen.from ? this.sendSealedTo(seen.from, ask, { peerPubkey: pk }) : this.sendSealed([pk], ask, { quiet: true })
+    sent.catch((e) => this._emit('error', { type: 'parts_ask_failed', id: info.id, code: codeOf(e) || 'send-failed', error: e }))
+  }
+
+  /**
+   * Me piden partes de algo que mandé: se sellan otra vez para quien las pide y salen, solo si era
+   * su destinatario. Si ya no las tengo (pasó la hora) o no era para él, se dice (`parts_ask_unknown`).
+   * @param {string | null} from @param {any} opened @param {MessageMeta} meta
+   */
+  async _onPartsAsk (from, opened, meta) {
+    const ask = readPartsAsk(opened)
+    const sent = ask ? this._sentParts.get(ask.id) : undefined
+    const pk = meta.fromPubkey
+    const to = sent && pk ? sent.to.find((p) => samePubkey(p, pk)) : undefined
+    if (!ask || !sent || !to) {
+      this._emit('error', { type: 'parts_ask_unknown', from, id: ask?.id, code: !ask ? 'bad-parts-ask' : 'parts-gone' })
+      return
+    }
+    try {
+      const sealPiece = await this._sealerFor(sent.bin, await this.encPubOf(to), to, sent.pilar)
+      for (const i of ask.miss) {
+        if (i >= sent.pieces.length) continue
+        const envelope = await sealPiece(sent.pieces[i])
+        if (from) await this._sendPiece(from, envelope, to, true, true)
+        else this._sendByPubkeyRaw([to], envelope, { keep: true })
+      }
+    } catch (e) {
+      this._emit('error', { type: 'send_failed', id: ask.id, to, code: codeOf(e) || 'send-failed', error: e })
+    }
   }
 
   /**

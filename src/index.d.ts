@@ -216,6 +216,11 @@ export interface IncomingProgress {
   status?: number
   /** Se le dijo a quien lo mandó y lo reenvía por el escalón siguiente: que el chat siga esperando. */
   retrying?: boolean
+  /**
+   * Dejaron de llegar partes y se le piden las que faltan a quien las mandó (0.82.0): el número del
+   * pedido (1 a 3). Tras el tercero sin ninguna nueva, `failed` con `parts-incomplete`.
+   */
+  asking?: number
 }
 
 export interface AbuseNotice {
