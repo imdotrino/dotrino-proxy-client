@@ -703,3 +703,8 @@ export const WAITING_CACHE: string
 export function waitingAccounts (): Promise<string[]>
 /** Apunta o quita una cuenta: la app que la tiene abierta sabe si le queda algo sin leer. */
 export function setAccountWaiting (account: string, waiting: boolean): Promise<void>
+
+/** ¿Este «es mío» vale para este nodo? Devuelve la cuenta que lo firmó, o null. */
+export function checkNodeClaim (claim: any, node: string, o: { verifySignedFor: (a: any) => Promise<{ ok: boolean, profileId?: string }>, same: (a: string, b: string) => boolean, now?: number }): Promise<{ profileId: string, exp: number } | null>
+export const NODES_CHANNEL: string
+export const NODE_CLAIM_AUD: string
