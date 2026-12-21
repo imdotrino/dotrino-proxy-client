@@ -2474,7 +2474,7 @@ export class WebSocketProxyClient {
       if (whole !== null) {
         this._incoming.delete(key)
         this._emit('incoming', from, { id, got: n, of: n, done: true, via: fullMeta.via || 'proxy' }, fullMeta)
-        try { this._emit('message', from, whole, { ...fullMeta, parts: n }) } finally { releaseParts() }
+        try { if (!this._takeNodeClaim(whole, fullMeta)) this._emit('message', from, whole, { ...fullMeta, parts: n }) } finally { releaseParts() }
         return
       }
       this._incoming.set(key, { from, meta: fullMeta })
@@ -2482,7 +2482,20 @@ export class WebSocketProxyClient {
       if (p) this._emit('incoming', from, { id, got: p.got, of: p.of, via: fullMeta.via || 'proxy' }, fullMeta)
       return
     }
+    if (this._takeNodeClaim(opened, fullMeta)) return
     this._emit('message', from, opened, fullMeta)
+  }
+
+  /**
+   * La firma de un nodo que le pedí: llega sellada (dice quién la manda) y no es para la app.
+   * @param {any} m @param {any} meta @returns {boolean} si era eso
+   */
+  _takeNodeClaim (m, meta) {
+    if (!m || typeof m !== 'object' || m.t !== NODE_CLAIM_TAG) return false
+    if (meta?.sealed && meta.fromPubkey) {
+      this._onNodeClaim(meta.fromPubkey, m.claim).catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'node-claim-failed', error: e }))
+    }
+    return true
   }
 
   /**
@@ -2587,11 +2600,12 @@ export class WebSocketProxyClient {
     if (isRelay(parsed)) { this._onRelay(from, fromPk, parsed).catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'relay-failed', error: e })); return }
     if (isRelayAck(parsed)) { this._onRelayAck(from, fromPk, parsed); return }
     if (parsed && typeof parsed === 'object' && parsed.t === NODE_CLAIM_REQ_TAG) {
-      if (this._isSuperpeer && this._nodeClaim) this._tryDirect(from, JSON.stringify({ t: NODE_CLAIM_TAG, claim: this._nodeClaim }))
-      return
-    }
-    if (parsed && typeof parsed === 'object' && parsed.t === NODE_CLAIM_TAG) {
-      if (fromPk) this._onNodeClaim(fromPk, parsed.claim).catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'node-claim-failed', error: e }))
+      // La firma lleva el acta de la cuenta (cien KB y más): no cabe en un mensaje directo. Va
+      // sellada por el camino normal, que la parte y elige por dónde.
+      if (this._isSuperpeer && this._nodeClaim && fromPk) {
+        this.sendSealed([fromPk], { t: NODE_CLAIM_TAG, claim: this._nodeClaim }, { app: 'dotrino-node' })
+          .catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'node-claim-send-failed', error: e }))
+      }
       return
     }
     if (parsed && !(parsed instanceof Uint8Array) && typeof parsed === 'object' && parsed.t === CDN_TAG) {
