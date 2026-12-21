@@ -291,6 +291,10 @@ export class BluetoothManager {
    * @param {string} centralId @param {Central} c @param {Uint8Array} rec
    */
   async _identify (centralId, c, rec) {
+    // Se aparta ANTES de buscar: si una negociación termina durante una de las esperas de abajo
+    // (después de que el bucle la saltara por no tener llave), `_retryHellos` tiene que ver el
+    // saludo pendiente y volver a probar. Apartarlo al final dejaba ese saludo sin contestar.
+    c.pendingHello = rec
     for (const p of this.peers.values()) {
       if (p.role !== 'peripheral' || p.state !== 'keyed' || p.central != null) continue
       let r
@@ -306,9 +310,8 @@ export class BluetoothManager {
       return
     }
     // Nadie lo esperaba TODAVÍA: el central puede escribir antes de que aquí termine de
-    // calcularse la llave. Se guarda el saludo y se prueba otra vez cuando una negociación
+    // calcularse la llave. El saludo queda apartado y se prueba otra vez cuando una negociación
     // quede lista (`_retryHellos`). A quien no se negoció no se le contesta nada.
-    c.pendingHello = rec
   }
 
   _retryHellos () {
