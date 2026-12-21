@@ -712,4 +712,6 @@ export function setAccountWaiting (account: string, waiting: boolean): Promise<v
 /** ¿Este «es mío» vale para este nodo? Devuelve la cuenta que lo firmó, o null. */
 export function checkNodeClaim (claim: any, node: string, o: { verifySignedFor: (a: any) => Promise<{ ok: boolean, profileId?: string }>, same: (a: string, b: string) => boolean, now?: number }): Promise<{ profileId: string, exp: number } | null>
 export const NODES_CHANNEL: string
+/** La app con la que se conecta un nodo Dotrino (`dotrino-node`). */
+export const NODE_APP: string
 export const NODE_CLAIM_AUD: string

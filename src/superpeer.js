@@ -31,6 +31,8 @@ export const NODES_CHANNEL = 'dotrino-nodes'
 /** En cuántos nodos se apoya un aparato a la vez. */
 export const MAX_NODES = 2
 /** Lo que firma la cuenta del dueño de un nodo: «este nodo es mío» (`signedFor`, aud). */
+/** La app con la que se conecta un nodo: a ella van los saludos por llave que lo buscan. */
+export const NODE_APP = 'dotrino-node'
 export const NODE_CLAIM_AUD = 'dotrino-node'
 export const NODE_CLAIM_REQ_TAG = '__dotrino_node_claim_req'
 export const NODE_CLAIM_TAG = '__dotrino_node_claim'

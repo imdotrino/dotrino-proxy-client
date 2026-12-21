@@ -12,7 +12,7 @@ import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, isPartsAsk, readPartsAsk, PARTS_ASK_TAG, SentParts, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, isPacked, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
-import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, NODES_CHANNEL, MAX_NODES, NODE_PENALTY_MS, NODE_CLAIM_REQ_TAG, NODE_CLAIM_TAG, checkNodeClaim, isRelay, isRelayAck, makeRelay, checkRelay, makeAck, checkAck } from './superpeer.js'
+import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, NODES_CHANNEL, NODE_APP, MAX_NODES, NODE_PENALTY_MS, NODE_CLAIM_REQ_TAG, NODE_CLAIM_TAG, checkNodeClaim, isRelay, isRelayAck, makeRelay, checkRelay, makeAck, checkAck } from './superpeer.js'
 import { CDN_TAG, CDN_MAX_HASHES, CDN_RELAY_MAX_BYTES, wireHash, cdnHashes, recipientKey, wrapKeyOf, sealedFor } from './cdn.js'
 
 /**
@@ -1951,15 +1951,11 @@ export class WebSocketProxyClient {
       }
       // La lista de nodos cambia poco: se lee al arrancar y cada 5 min (no más: lo pide cada aparato).
       if (this._findNodes && n++ % 10 === 0) await this._findNodesNow().catch(() => {})
-      const now = Date.now()
       for (const sp of new Set([...this._superpeers, ...this._nodeCandidates])) {
-        const t = this._directTokenFor(sp, undefined)
-        if (!t) { this.locate(sp).then((tok) => { if (tok) this._upgradeDirect([tok]) }).catch(() => {}); continue }
-        // A un candidato con canal se le pide su firma (y cada 5 min, hasta que la dé).
-        if (this._findNodes && !this._nodeVerified.has(sp) && now - (this._nodeClaimAsked.get(sp) || 0) > 5 * 60_000) {
-          this._nodeClaimAsked.set(sp, now)
-          this._tryDirect(t, JSON.stringify({ t: NODE_CLAIM_REQ_TAG }))
-        }
+        if (this._directTokenFor(sp, undefined)) { this._askNodeClaim(sp); continue }
+        // Sin canal: se busca su conexión de nodo (con app: un saludo por llave sin app es un
+        // error del que manda) y, en cuanto abre canal, se le pide la firma (`_askNodeClaimSoon`).
+        this.locate(sp, { app: NODE_APP }).then((tok) => { if (tok) { this._upgradeDirect([tok]); this._askNodeClaimSoon(sp) } }).catch(() => {})
       }
     }
     const timer = /** @type {any} */ (setInterval(tick, 30_000))
@@ -2055,6 +2051,33 @@ export class WebSocketProxyClient {
   _penalizeNode (node) {
     this._nodePenalty.set(node, Date.now() + NODE_PENALTY_MS)
     if (this._findNodes) for (const sp of [...this._superpeers]) if (samePubkey(sp, node)) this._superpeers.delete(sp)
+  }
+
+  /**
+   * A un candidato con canal se le pide su firma, y cada 5 min hasta que la dé.
+   * @param {string} sp
+   */
+  _askNodeClaim (sp) {
+    const t = this._directTokenFor(sp, undefined)
+    const now = Date.now()
+    if (!t || !this._findNodes || this._nodeVerified.has(sp) || now - (this._nodeClaimAsked.get(sp) || 0) <= 5 * 60_000) return false
+    this._nodeClaimAsked.set(sp, now)
+    this._tryDirect(t, JSON.stringify({ t: NODE_CLAIM_REQ_TAG }))
+    return true
+  }
+
+  /**
+   * Pide la firma en cuanto el canal con el nodo abre (hasta 15 s), sin esperar al siguiente
+   * tic de 30 s: un aparato recién llegado empieza a usar el nodo en segundos.
+   * @param {string} sp
+   */
+  _askNodeClaimSoon (sp) {
+    let tries = 30
+    const step = () => {
+      if (this._askNodeClaim(sp) || this._directTokenFor(sp, undefined) || --tries <= 0) return
+      const tm = /** @type {any} */ (setTimeout(step, 500)); tm.unref?.()
+    }
+    step()
   }
 
   /**
