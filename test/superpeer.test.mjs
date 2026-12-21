@@ -148,3 +148,11 @@ test('«este nodo es mío»: vale si lo firma una cuenta y es para ESE nodo', as
   await checkNodeClaim(claim, 'N1', { verifySignedFor: async (a) => { seen = a; return { ok: true, profileId: 'x' } }, same })
   assert.equal(seen.audience, 'dotrino-node')
 })
+
+test('la misma llave con los campos en otro orden agrupa igual (partes por caminos distintos)', async () => {
+  const { pubkeyKey } = await import('../src/signature.js')
+  const a = JSON.stringify({ kty: 'EC', crv: 'P-256', x: 'X', y: 'Y' })
+  const b = JSON.stringify({ crv: 'P-256', x: 'X', y: 'Y', kty: 'EC', ext: true })
+  assert.equal(pubkeyKey(a), pubkeyKey(b))
+  assert.notEqual(pubkeyKey(a), pubkeyKey(JSON.stringify({ kty: 'EC', crv: 'P-256', x: 'X', y: 'Z' })))
+})

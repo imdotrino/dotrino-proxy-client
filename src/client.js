@@ -1,4 +1,4 @@
-import { buildSignedChannel, getPublicKeyJwk, signData, samePubkey, verifyData } from './signature.js'
+import { buildSignedChannel, getPublicKeyJwk, signData, samePubkey, pubkeyKey, verifyData } from './signature.js'
 import { seal, open, isSealed, isBinSealed, BIN_SEALED, makeMessageKey, encryptBytes, decryptBytes } from './sealing.js'
 import { buildEncPubStatement, readEncPubStatement, isEncPub } from './encpub.js'
 import { WebRTCManager, RTC_TAG, DEFAULT_ICE_SERVERS, loadNodePeerConnection, resolvePeerConnection, pinTurnToIPv4 } from './webrtc.js'
@@ -2431,6 +2431,13 @@ export class WebSocketProxyClient {
    * @param {MessageMeta} fullMeta
    */
   _handOpened (from, opened, fullMeta) {
+    // Lo que llega por el proxio dirigido a mi TOKEN no trae la llave de quien lo manda; la sé por
+    // su saludo firmado. Sin esto, las partes de un mismo envío que llegan unas por el canal directo
+    // y otras por el proxio se agrupaban como de dos remitentes y no se rearmaban nunca.
+    if (!fullMeta.fromPubkey && from) {
+      const pk = this._tokenPubkeys.get(from)
+      if (pk) fullMeta = { ...fullMeta, fromPubkey: pk }
+    }
     // «No pude bajarlo» de alguien a quien se le mandó algo por un almacén. Solo sellado (dice quién).
     if (isMailboxNack(opened)) {
       if (fullMeta.sealed && !fullMeta.viaMailbox) this._onMailboxNack(from, opened, fullMeta)
@@ -2454,7 +2461,9 @@ export class WebSocketProxyClient {
     }
     if (isPart(opened)) {
       // Se agrupa por quien selló: solo esa llave pudo armar cada parte.
-      const sender = fullMeta.senderEncPub || fullMeta.fromPubkey || from || ''
+      // La llave normalizada: las partes de un mismo envío llegan unas por el canal directo y otras
+      // por el proxio, y cada camino escribe el JWK con otro orden de campos.
+      const sender = fullMeta.senderEncPub || pubkeyKey(fullMeta.fromPubkey || '') || from || ''
       const id = opened.__dotrino_part?.id
       const key = `${sender}|${id}`
       // Cada parte de la cola se acusa cuando el mensaje está entero (o falló): si la app muere a mitad,
@@ -2602,8 +2611,10 @@ export class WebSocketProxyClient {
     if (parsed && typeof parsed === 'object' && parsed.t === NODE_CLAIM_REQ_TAG) {
       // La firma lleva el acta de la cuenta (cien KB y más): no cabe en un mensaje directo. Va
       // sellada por el camino normal, que la parte y elige por dónde.
-      if (this._isSuperpeer && this._nodeClaim && fromPk) {
-        this.sendSealed([fromPk], { t: NODE_CLAIM_TAG, claim: this._nodeClaim }, { app: 'dotrino-node' })
+      // A la app de quien la pidió: con otra, el proxio la guarda para esa app y no le llega nunca.
+      const app = this._tokenApps.get(from)
+      if (this._isSuperpeer && this._nodeClaim && fromPk && app) {
+        this.sendSealed([fromPk], { t: NODE_CLAIM_TAG, claim: this._nodeClaim }, { app })
           .catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'node-claim-send-failed', error: e }))
       }
       return
@@ -3344,7 +3355,7 @@ export class WebSocketProxyClient {
   async _fetchMailbox (from, notice, meta) {
     const mid = mailboxMessageId(notice)
     if (!mid) return this._downloadMailbox(from, notice, meta)
-    const key = `${meta.senderEncPub || meta.fromPubkey || from || ''}|${mid}`
+    const key = `${meta.senderEncPub || pubkeyKey(meta.fromPubkey || '') || from || ''}|${mid}`
     // Ya se está bajando (otra copia del mismo aviso): esta se acusa, la otra lleva el archivo.
     if (this._fetching.has(key)) return true
     this._fetching.add(key)

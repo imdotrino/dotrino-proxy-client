@@ -223,6 +223,20 @@ export async function signData (data) {
 }
 
 /**
+ * La misma llave escrita de otra forma (el orden de los campos del JWK cambia según quien la
+ * serializó: el proxio, el saludo del canal directo) da la misma clave. Para agrupar por remitente.
+ * @param {string} pk @returns {string}
+ */
+export function pubkeyKey (pk) {
+  if (typeof pk !== 'string') return ''
+  try {
+    const x = JSON.parse(pk)
+    if (x && typeof x.x === 'string' && typeof x.y === 'string') return `${x.kty}|${x.crv}|${x.x}|${x.y}`
+  } catch (_) { /* no es un JWK: se usa tal cual */ }
+  return pk
+}
+
+/**
  * ¿SON LA MISMA LLAVE? Nunca `===` sobre el JWK serializado.
  *
  * Es trampa conocida del ecosistema: un JWK serializado NO es canónico, así que la misma
