@@ -112,7 +112,14 @@ va sellado de extremo a extremo. La ventana lo dice.
 1. **Hecho (0.78.0):** superpar en `@dotrino/proxy-client` (`superpeer`, `superpeers`, `decideRoute` → `superpeer`, marco firmado por quien manda). Falta que los aparatos sepan qué superpares usar: eso lo da la señalización (fase 3).
 2. Binario con la ventana: túnel y estado.
 3. Federación abierta y la firma de colaboración.
-4. Límites para quien no colabora.
+4. Límites para quien no colabora. **Construida y APAGADA (2026-12-22):** el nodo presenta al
+   proxio la firma de su cuenta (`node-claim`, proxy-client 0.83.0, websocket-proxy 1.17.0) y,
+   mientras esté conectado, esa cuenta colabora. Con `NODE_LIMITS=on` en el proxio, un mensaje de
+   más de 64 KB de quien no colabora se rechaza con `limit-non-contributor` (`contributors.js`).
+   Falta antes de encenderla: las identidades de preferencia (hasta 5 por nodo, lista firmada por
+   la cuenta), que proxy-client baje de escalón ante `limit-non-contributor`, y el límite de
+   crafteos de gridgame (10 al día), que necesita que los demás jugadores puedan comprobar si
+   quien craftea colabora.
 
 
 ## Hecho el 2026-12-17

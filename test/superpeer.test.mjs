@@ -156,3 +156,28 @@ test('la misma llave con los campos en otro orden agrupa igual (partes por camin
   assert.equal(pubkeyKey(a), pubkeyKey(b))
   assert.notEqual(pubkeyKey(a), pubkeyKey(JSON.stringify({ kty: 'EC', crv: 'P-256', x: 'X', y: 'Z' })))
 })
+
+test('el nodo presenta su firma al proxio que sabe recibirla (node-claim), y no al que no', async () => {
+  const { WebSocketProxyClient: W } = await import('../src/client.js')
+  const claim = { body: { aud: 'dotrino-node', node: 'n' }, signature: 's', publickey: 'p', chain: [] }
+  const c = new W({ url: 'ws://x', autoReconnect: false, superpeer: true, nodeClaim: claim })
+  const sent = []
+  c._request = async (frame, type) => { sent.push([frame, type]); return { type } }
+  c.caps = ['channels']
+  await c._presentNodeClaim()
+  assert.equal(sent.length, 0, 'un proxio anterior a 1.17.0 no lo entiende: no se le pide')
+  c.caps = ['channels', 'node-claim']
+  await c._presentNodeClaim()
+  assert.deepEqual(sent, [[{ type: 'node-claim', claim }, 'node-claim']])
+  // Un rechazo se avisa con su código, no se calla.
+  const errors = []
+  c.on('error', (e) => errors.push(e))
+  c._request = async () => { throw Object.assign(new Error('bad'), { code: 'bad-claim' }) }
+  await c._presentNodeClaim()
+  assert.equal(errors[0]?.code, 'bad-claim')
+  // Una firma nueva vuelve a anunciarse en el próximo tic.
+  c._nodesPublishedAs = 'tok'
+  c.setNodeClaim(claim)
+  assert.equal(c._nodesPublishedAs, null)
+  c.close()
+})

@@ -1919,7 +1919,24 @@ export class WebSocketProxyClient {
   }
 
   /** El «es mío» de este nodo (lo pide quien se apoya en él). @param {any} claim */
-  setNodeClaim (claim) { this._nodeClaim = claim || null }
+  setNodeClaim (claim) {
+    this._nodeClaim = claim || null
+    // Que el proxio se entere en el próximo tic: se vuelve a anunciar con la firma nueva.
+    this._nodesPublishedAs = null
+  }
+
+  /**
+   * EL NODO LE DICE AL PROXIO DE QUIÉN ES (`node-claim`, websocket-proxy ≥ 1.17.0): mientras esta
+   * conexión siga abierta, la cuenta que lo firmó colabora con la red y el proxio no le aplica el
+   * límite de quien no colabora (fase 4, `docs/nodo-dotrino.md`). Un proxio anterior no lo sabe
+   * hacer: no se le pide. Un rechazo se avisa con su código.
+   */
+  async _presentNodeClaim () {
+    if (!this._nodeClaim || !Array.isArray(this.caps) || !this.caps.includes('node-claim')) return
+    try { await this._request({ type: 'node-claim', claim: this._nodeClaim }, 'node-claim') } catch (e) {
+      this._emit('error', { type: 'superpeer', code: codeOf(e) || 'node-claim-failed', error: e })
+    }
+  }
 
   /** Las llaves de los superpares en los que me apoyo. @param {string[]} list */
   setSuperpeers (list) {
@@ -1945,6 +1962,7 @@ export class WebSocketProxyClient {
         if (n % 10 === 0 || this._nodesPublishedAs !== this.token) {
           this._nodesPublishedAs = this.token
           await this.publish(NODES_CHANNEL).catch((e) => { this._nodesPublishedAs = null; this._emit('error', { type: 'superpeer', code: codeOf(e) || 'publish-failed', error: e }) })
+          await this._presentNodeClaim()
         }
         n++
         return
@@ -3920,6 +3938,7 @@ export class WebSocketProxyClient {
       case 'enc-lookup':
       case 'acta-get':
       case 'acta-put':
+      case 'node-claim':
         this._resolvePending(data, type)
         break
       case 'error':
