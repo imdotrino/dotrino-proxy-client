@@ -56,14 +56,37 @@ const DEFAULT_MTU = 23
 const lower = (u) => String(u).toLowerCase()
 
 /**
- * UN SOLO DUEÑO POR PROCESO. BlueZ deja registrar varias aplicaciones con el mismo servicio,
+ * UN SOLO DUEÑO POR MÁQUINA. BlueZ deja registrar varias aplicaciones con el mismo servicio,
  * pero quien se conecta solo ve la primera: un segundo cliente anunciaría y nadie lo
- * encontraría. Así que el primero que abre se lo queda, y los demás siguen sin Bluetooth
- * (`bluetoothAvailable` en false), que es lo que de verdad tienen. La bóveda con varios
- * perfiles en un proceso lo nota: el Bluetooth es del primero que arrancó.
+ * encontraría. Y desde otro proceso es peor: las direcciones fijas (`SVC_HANDLE`) ya están
+ * cogidas, el registro falla y `bluetoothd` (5.85) se cae a los pocos segundos, con el teléfono
+ * que estuviera en una llamada (visto el 2026-12-23: 21 caídas en tres días). Así que el primero
+ * que abre se lo queda, y los demás siguen sin Bluetooth (`bluetoothAvailable` en false), que es lo
+ * que de verdad tienen. La bóveda con varios perfiles lo nota: el Bluetooth es del primero que
+ * arrancó.
  */
 /** @type {BluezAdapter | null} */
 let owner = null
+
+/**
+ * Un socket abstracto: no deja archivo, y el sistema lo suelta solo si el proceso muere. Hay uno por
+ * bus: una prueba con su propio BlueZ no le quita el turno a los programas de verdad.
+ */
+const machineLock = () => '\0dotrino-ble' + (process.env.DBUS_SYSTEM_BUS_ADDRESS || '')
+
+/**
+ * El turno de esta máquina, o null si lo tiene otro programa.
+ * @returns {Promise<(() => void) | null>} para soltarlo
+ */
+async function claimMachine () {
+  const netMod = 'node:net'
+  const { createServer } = /** @type {typeof import('node:net')} */ (await import(netMod))
+  return new Promise((resolve, reject) => {
+    const s = createServer((c) => c.destroy())
+    s.once('error', (e) => /** @type {NodeJS.ErrnoException} */ (e).code === 'EADDRINUSE' ? resolve(null) : reject(e))
+    s.listen(machineLock(), () => { s.unref(); resolve(() => { s.close() }) })
+  })
+}
 
 /** @returns {Promise<BluezAdapter | null>} */
 export async function openBluez () {
@@ -86,8 +109,9 @@ export async function openBluez () {
     return ifs[ADAPTER] && ifs['org.bluez.GattManager1'] && ifs['org.bluez.LEAdvertisingManager1'] && plain(ifs[ADAPTER]).Powered
   })
   if (!path) { bus.close(); return null }
-  if (owner) { bus.close(); return null }
-  owner = new BluezAdapter(bus, path, objs)
+  const release = owner ? null : await claimMachine().catch((e) => { bus.close(); throw e })
+  if (!release) { bus.close(); return null }
+  owner = new BluezAdapter(bus, path, objs, release)
   return owner
 }
 
@@ -97,8 +121,10 @@ class BluezAdapter {
    * @param {DBusConnection} bus
    * @param {string} adapterPath
    * @param {Record<string, Record<string, DBusValue>>} objs
+   * @param {() => void} release  suelta el turno de la máquina
    */
-  constructor (bus, adapterPath, objs) {
+  constructor (bus, adapterPath, objs, release) {
+    this.release = release
     this.bus = bus
     this.adapterPath = adapterPath
     /** @type {PeripheralServer | null} */
@@ -123,6 +149,12 @@ class BluezAdapter {
 
   /** @param {PeripheralServer} server */
   async start (server) {
+    // Si no se pudo registrar, el turno es de otro: no se queda cogido por quien no lo usa.
+    try { await this._register(server) } catch (e) { await this.stop().catch(() => {}); throw e }
+  }
+
+  /** @param {PeripheralServer} server */
+  async _register (server) {
     this.server = server
     await this.bus.addMatch(`type='signal',sender='${BLUEZ}'`)
     /** @param {string} uuid */
@@ -203,7 +235,19 @@ class BluezAdapter {
 
   /** @param {string} device */
   async drop (device) {
-    await this.bus.call({ destination: BLUEZ, path: device, iface: DEVICE, member: 'Disconnect' }).catch(() => {})
+    await this._disconnect(device).catch(() => {})
+  }
+
+  /**
+   * `Disconnect` corta TODO lo que ese aparato tenga con la computadora. A uno enlazado por el
+   * usuario (su teléfono como manos libres, unos audífonos) no se le corta: el canal de Dotrino no
+   * enlaza nunca, así que ese enlace es de otra cosa.
+   * @param {string} device
+   */
+  async _disconnect (device) {
+    const [paired] = await this.bus.call({ destination: BLUEZ, path: device, iface: PROPS, member: 'Get', signature: 'ss', body: [DEVICE, 'Paired'] })
+    if (plain(paired)) return
+    await this.bus.call({ destination: BLUEZ, path: device, iface: DEVICE, member: 'Disconnect' })
   }
 
   // ---------- central ----------
@@ -237,14 +281,14 @@ class BluezAdapter {
     // Si ya estábamos conectados (el otro es central de nosotros), el enlace es el mismo:
     // al terminar no se corta, o se le cortaría su canal.
     const wasConnected = await getProp(DEVICE, 'Connected').catch(() => false)
-    if (!wasConnected) await withTimeout(call('Connect'), CONNECT_TIMEOUT_MS, () => call('Disconnect').catch(() => {}))
+    if (!wasConnected) await withTimeout(call('Connect'), CONNECT_TIMEOUT_MS, () => this.drop(path))
     if (!await getProp(DEVICE, 'ServicesResolved').catch(() => false)) {
-      await withTimeout(this._waitResolved(path), CONNECT_TIMEOUT_MS, () => wasConnected ? null : call('Disconnect').catch(() => {}))
+      await withTimeout(this._waitResolved(path), CONNECT_TIMEOUT_MS, () => wasConnected ? null : this.drop(path))
     }
     const [objs] = await this.bus.call({ destination: BLUEZ, path: '/', iface: OM, member: 'GetManagedObjects' })
     const svc = Object.keys(objs).find((/** @type {string} */ p) => p.startsWith(path + '/') && objs[p][GATT_SVC] && lower(plain(objs[p][GATT_SVC]).UUID) === SERVICE_UUID)
     if (!svc) {
-      if (!wasConnected) await call('Disconnect').catch(() => {})
+      if (!wasConnected) await this.drop(path)
       throw new Error('bluez: that device has no Dotrino service')
     }
     /** @type {Record<string, string>} */
@@ -292,7 +336,7 @@ class BluezAdapter {
       close: async () => {
         if (closed) return
         if (chars[TX_UUID] && this.valueHandlers.has(chars[TX_UUID])) await call('StopNotify', GATT_CHR, chars[TX_UUID]).catch(() => {})
-        if (!wasConnected) await call('Disconnect').catch(() => {})
+        if (!wasConnected) await this.drop(path)
         fireClose()
       },
       onClose: (/** @type {() => void} */ cb) => closeCbs.add(cb),
@@ -353,6 +397,8 @@ class BluezAdapter {
       await this.bus.call({ destination: BLUEZ, path: this.adapterPath, iface: 'org.bluez.GattManager1', member: 'UnregisterApplication', signature: 'o', body: [APP] }).catch(() => {})
     }
     this.bus.close()
+    // Después de cerrar el bus: BlueZ ya quitó lo nuestro cuando el siguiente se registra.
+    this.release()
     if (owner === this) owner = null
   }
 }

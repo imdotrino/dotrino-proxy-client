@@ -47,10 +47,13 @@ Donde no existe, el escalón no está y todo sigue por los demás. Eso no es un 
 y descubrir, la red local (`lan.md`, mDNS) sí existe en Node en las tres plataformas, y
 `announceNearby` / `discoverNearby` usan los dos medios a la vez.
 
-**En Linux, un solo dueño por proceso.** BlueZ deja registrar varias veces el mismo servicio,
-pero quien se conecta solo ve el primero. Así que el primer cliente del proceso que abre el
-Bluetooth se lo queda, y los demás siguen sin él (`bluetoothAvailable` en `false`). Lo nota la
-bóveda con varios perfiles en un proceso: el Bluetooth es del perfil que arrancó primero.
+**En Linux, un solo dueño por máquina.** BlueZ deja registrar varias veces el mismo servicio,
+pero quien se conecta solo ve el primero; y si el segundo es otro proceso, sus direcciones fijas ya
+están cogidas, el registro falla y `bluetoothd` se cae para todos (también para el teléfono que use la
+computadora de manos libres). Así que el primer cliente que abre el Bluetooth se lo queda (un socket
+abstracto, `\0dotrino-ble`, que se suelta solo si el programa muere) y los demás siguen sin él
+(`bluetoothAvailable` en `false`). A un aparato que el usuario enlazó con la computadora nunca se le
+corta la conexión.
 
 ## 3. GATT
 
