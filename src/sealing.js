@@ -26,7 +26,7 @@ const VERSION = 1
  * publica tipos.
  * @typedef {{
  *   wrapForMember (args: { cek: string, memberEncPub: string }): Promise<any>,
- *   openWrap (args: { wrap: any, myEncPrivateKey: CryptoKey }): Promise<string>,
+ *   openWrap (args: { wrap: any, myEncPrivateKey: CryptoKey | import('./index.js').ExternalEncKey }): Promise<string>,
  *   makeContentKey?: () => Promise<string>,
  *   encryptBytesWithCek?: (args: { cek: string, bytes: Uint8Array }) => Promise<{ iv: Uint8Array, ct: Uint8Array }>,
  *   decryptBytesWithCek?: (args: { cek: string, iv: Uint8Array, ct: Uint8Array }) => Promise<Uint8Array>,
@@ -98,7 +98,7 @@ export async function seal (message, peerEncPub) {
 /**
  * Open a message sealed to me. Throws if it is not mine or was tampered with.
  * @param {any} envelope
- * @param {CryptoKey} myEncPrivateKey
+ * @param {CryptoKey | import('./index.js').ExternalEncKey} myEncPrivateKey
  * @returns {Promise<any>}
  */
 export async function open (envelope, myEncPrivateKey) {

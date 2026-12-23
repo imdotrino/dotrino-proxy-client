@@ -5,7 +5,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { LanSignals, unpack } from '../src/lan/signals.js'
+import { LanSignals, unpack, pairKeys } from '../src/lan/signals.js'
 import { makeEncKeypair } from '../src/sealing.js'
 
 const same = (a, b) => a === b
@@ -106,4 +106,18 @@ test('dos miembros se encuentran y se pasan una señal grande; uno de fuera ve b
   assert.ok(unpack(last).length >= 1)
 
   la.stop(); lb.stop(); lx.stop()
+})
+
+test('con la llave de cifrado en otro programa (Dotrino Identity) salen las mismas llaves de pareja', async () => {
+  const { subtle } = globalThis.crypto
+  const [me, peer] = [await makeEncKeypair(), await makeEncKeypair()]
+  const handle = {
+    external: true,
+    deriveBits: async (pub) => subtle.deriveBits({ name: 'ECDH', public: await subtle.importKey('jwk', JSON.parse(pub), { name: 'ECDH', namedCurve: 'P-256' }, false, []) }, me.privateKey, 256)
+  }
+  const mine = await pairKeys(handle, peer.encPub, 'me', 'peer')
+  const theirs = await pairKeys(peer.privateKey, me.encPub, 'peer', 'me')
+  const iv = new Uint8Array(12)
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv }, mine.send.aes, new Uint8Array([7]))
+  assert.deepEqual(new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv }, theirs.recv.aes, ct)), new Uint8Array([7]))
 })

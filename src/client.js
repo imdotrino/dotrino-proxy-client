@@ -607,7 +607,7 @@ export class WebSocketProxyClient {
       const { LanSignals } = await import(/* @vite-ignore */ mod)
       const lan = new LanSignals({
         myPub: /** @type {string} */ (this.myPublickey),
-        myEncPrivateKey: /** @type {CryptoKey} */ (this.myEncPrivateKey),
+        myEncPrivateKey: this.myEncPrivateKey,
         members: /** @type {any} */ (this._accountMembers),
         myToken: () => this.token,
         app: this.app || null,

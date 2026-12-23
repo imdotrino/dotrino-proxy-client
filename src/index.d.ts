@@ -22,7 +22,7 @@ export interface WebSocketProxyClientOptions {
   /** Refuse to send OR accept directed messages in the clear (`send` and `sendByPubkey`). */
   requireSealed?: boolean
   /** My encryption private key, to open what is sealed to me (headless devices). */
-  myEncPrivateKey?: CryptoKey
+  myEncPrivateKey?: CryptoKey | ExternalEncKey
   /**
    * My PUBLIC encryption key. With it set, `identify` announces it (signed) so anyone who
    * knows my pubkey can seal to me without ever having paired.
@@ -596,8 +596,10 @@ export function getWebSocketProxyClient (
 
 /** Seal a message towards a peer's encryption public key (headless devices). */
 export function seal (message: any, peerEncPub: string): Promise<any>
+/** The handle of an encryption key kept by another program (the phone's chip, Dotrino Identity). */
+export interface ExternalEncKey { external: true, deriveBits (peerPubJwk: string): Promise<ArrayBuffer> }
 /** Open a message sealed to me with my own encryption private key. */
-export function open (envelope: any, myEncPrivateKey: CryptoKey): Promise<any>
+export function open (envelope: any, myEncPrivateKey: CryptoKey | ExternalEncKey): Promise<any>
 /** Is this the pillar's sealed envelope? */
 export function isSealed (message: any): boolean
 /** A durable encryption keypair for a headless device. */

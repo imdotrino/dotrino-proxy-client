@@ -35,11 +35,15 @@ async function importEncPub (jwk) {
  * Las llaves de pareja con un miembro, UNA POR SENTIDO: la de mandar de uno es la de recibir del
  * otro. Con una sola, cada aparato descifraba sus propios paquetes (el multicast le vuelve) y su
  * contador le tapaba el del otro.
- * @param {CryptoKey} myEncPrivateKey @param {string} theirEncPub @param {string} myPub @param {string} theirPub
+ * @param {CryptoKey | import('../index.js').ExternalEncKey} myEncPrivateKey  la privada, o el
+ *   asa de una que vive en otro programa (Dotrino Identity): da los mismos 32 bytes sin soltarla
+ * @param {string} theirEncPub @param {string} myPub @param {string} theirPub
  * @returns {Promise<{ send: { aes: CryptoKey, mac: CryptoKey }, recv: { aes: CryptoKey, mac: CryptoKey } }>}
  */
 export async function pairKeys (myEncPrivateKey, theirEncPub, myPub, theirPub) {
-  const bits = await subtle().deriveBits({ name: 'ECDH', public: await importEncPub(theirEncPub) }, myEncPrivateKey, 256)
+  const bits = 'external' in myEncPrivateKey
+    ? await myEncPrivateKey.deriveBits(theirEncPub)
+    : await subtle().deriveBits({ name: 'ECDH', public: await importEncPub(theirEncPub) }, myEncPrivateKey, 256)
   const base = await subtle().importKey('raw', bits, 'HKDF', false, ['deriveKey'])
   const hk = (/** @type {string} */ info) => ({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: enc.encode(info) })
   const dir = async (/** @type {string} */ from, /** @type {string} */ to) => ({
@@ -112,7 +116,7 @@ export class LanSignals {
   /**
    * @param {object} o
    * @param {string} o.myPub                      la llave de identidad de este aparato
-   * @param {CryptoKey} o.myEncPrivateKey         su llave de cifrado (la del acta)
+   * @param {CryptoKey | import('../index.js').ExternalEncKey} o.myEncPrivateKey         su llave de cifrado (la del acta)
    * @param {() => Member[] | Promise<Member[]>} o.members  los miembros del acta
    * @param {() => string | null} o.myToken
    * @param {string | null} [o.app]
