@@ -625,6 +625,10 @@ client.on('channel_joined', (_ch, t) => client.helloTo(t))             // y a lo
 - **Quien se va, se olvida** (`peer_disconnected`). Los tokens no se reciclan.
 - **`await client.whoIs(token)`** (0.44.0+): de quién es un token, saludando si nadie lo dijo todavía
   (lo que da canjear un código de emparejar). `null` si no contesta a tiempo.
+- **`await client.askSealed(token, question, { isReply, timeoutMs })`** (0.85.0+): preguntar a quien solo se
+  conoce por su token (el testigo de un canal, el nodo de alguien). La pregunta va sellada a la llave que
+  esa identidad anunció y lleva dentro `rek`, una llave de un solo uso a la que se sella la respuesta. Quien
+  contesta: `client.sendSealedTo(from, answer, { peerEncPub: question.rek, pilar: true })`.
 
 **No autentica, y no hace falta que lo haga.** Mentir sobre la propia identidad solo
 consigue que te sellen a una llave que no puedes abrir: el embustero se queda sin leer y
@@ -804,10 +808,20 @@ await client.registerWake({ publicKey: commPub, sign: commSign, url: 'https://�
 Con `channel` (0.38.0+), listar ese canal vacío también la despierta, y `list()` devuelve el
 array con `waking: true` para que quien busca espere unos segundos.
 
+- **El `acta` no sale de aquí** (0.85.0+, websocket-proxy ≥ 1.18.0): al proxio va su credencial de ruta
+  (`acta.route`), que no lleva nombres. Vale igual para `identifyAs({ acta })`; pasa el acta siempre que
+  pases `cert`, o irá el papel entero.
 - Firma la **llave de comunicación** de la bóveda (no la maestra); el `acta` prueba que es
   miembro de la cuenta, y el timbre se guarda para la cuenta (`profileId`).
 - Necesita `websocket-proxy` ≥ 1.7.0. La URL lleva su propio secreto: el proxio es el único
   que la conoce además de la bóveda.
+
+## Las señales del canal directo van cerradas (0.85.0+)
+
+Para abrir WebRTC o Bluetooth las dos puntas se mandan sus direcciones, también las de la red de casa.
+Cada cliente estrena una llave al arrancar y la dice en su saludo (`sk`); con ella el otro cierra sus
+señales (`src/signalbox.js`). La app no hace nada. A un cliente anterior, que no dice su llave, le llegan
+en claro hasta el corte.
 
 ## Push programado / auto-recordatorios (0.6.0+)
 
@@ -819,7 +833,7 @@ const { jobId, nextFire } = await client.schedulePush({
   publicKey: id.me.publickey,
   sign: (d) => id.signData(d),
   when: Date.now() + 3600_000,
-  payload: { title: 'Recordatorio', body: 'Revisá tus pronósticos' } // opcional
+  payload: { title: 'Recordatorio', body: 'Revisá tus pronósticos' } // opcional; se queda en este navegador
 })
 
 // Recurrente (cron + timezone IANA): lunes 08:30 hora de Buenos Aires
@@ -837,6 +851,7 @@ await client.cancelScheduledPush({ publicKey: id.me.publickey, sign: (d) => id.s
 Notas:
 - **One-shot vs recurrente**: pasá `when` (Date|ms) **o** `cron` (+ `tz`). El cron es de 5 campos (estándar).
 - **Catch-up**: si el proxy estuvo caído cuando vencía un job, **no** lo dispara tarde — los one-shot vencidos se descartan y los recurrentes avanzan al próximo futuro.
+- **El texto no sale del navegador** (0.85.0+): al proxio va cuándo suena y una referencia al azar; `payload` se guarda aquí (Cache API) y el service worker lo busca al sonar. La app tiene que servir el `sw/dotrino-push-sw.js` de esta versión: uno anterior enseña el aviso genérico. Donde no hay Cache API (Node), `payload` lanza `no-local-store`.
 - **Best-effort**: un recordatorio es un timbre puro (no un mensaje); si al disparar no hay subscription activa, no pasa nada (no se encola).
 - **Dirigido a la app** (0.40.0+, proxio ≥ 1.9.0): con `app` en el cliente, el recordatorio suena solo en la suscripción de esa app, no en todas las apps del perfil que tengan push. `listScheduledPushes` devuelve el `app` de cada uno.
 

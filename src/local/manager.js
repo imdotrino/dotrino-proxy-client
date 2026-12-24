@@ -140,7 +140,8 @@ export class LocalManager {
   async here (pubkey) {
     if (!this.adapter) return false
     const id = await localId(pubkey)
-    return id !== this.myId && this.adapter.exists(id)
+    // Se mira otra vez: `stop` pudo llegar mientras se resumía la llave.
+    return id !== this.myId && !!this.adapter?.exists(id)
   }
 
   /** El token del canal abierto con esa llave, o null. @param {string} pubkey */

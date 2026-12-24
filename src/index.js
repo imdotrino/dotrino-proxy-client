@@ -9,6 +9,7 @@ export {
   ENCPUB_V, ENCPUB_AUD, encPubBody, isEncPub,
   buildEncPubStatement, readEncPubStatement,
 } from './encpub.js'
+export { inviteKeys, sealInvite, openInvite, isInviteSealed } from './invite-seal.js'
 
 export { listTransports, routeOf } from './stats.js'
 export { WAITING_CACHE, waitingAccounts, setAccountWaiting } from './waiting.js'

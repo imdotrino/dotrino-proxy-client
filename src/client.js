@@ -1,3 +1,7 @@
+import { SignalBox, SIGNAL_TAG } from './signalbox.js'
+import { makeEncKeypair } from './sealing.js'
+import { routeOf, sealRecord, openRecord, openWithKeys } from './records.js'
+import { keepReminder, readReminder, forgetReminder, dropReminder } from './reminders.js'
 import { buildSignedChannel, getPublicKeyJwk, signData, samePubkey, pubkeyKey, verifyData } from './signature.js'
 import { seal, open, isSealed, isBinSealed, BIN_SEALED, makeMessageKey, encryptBytes, decryptBytes } from './sealing.js'
 import { buildEncPubStatement, readEncPubStatement, isEncPub } from './encpub.js'
@@ -180,6 +184,13 @@ export class WebSocketProxyClient {
      */
     this.requireSealed = options.requireSealed === true
     this.myEncPrivateKey = options.myEncPrivateKey || null
+    /**
+     * OTRAS LLAVES CON LAS QUE TAMBIÉN SE ABRE (0.85.0), que no se anuncian. Un servicio se conecta
+     * con una de un solo uso para la respuesta de su bóveda, y a la vez le llegan avisos sellados a
+     * su llave fija del acta: con una sola, esos avisos salían como «no es para mí».
+     * @type {Set<CryptoKey | import('./index.js').ExternalEncKey>}
+     */
+    this._openKeys = new Set(options.openWith || [])
 
     /**
      * QUÉ APP ES ESTA (websocket-proxy ≥ 1.4.0). En un teléfono varias apps hablan con la
@@ -245,6 +256,12 @@ export class WebSocketProxyClient {
     this._pubkeySpeaks = new Map()
     /** @type {Set<string>} */
     this._helloSent = new Set()
+    /** Con qué se cierran las señales del canal directo. */
+    this._signals = new SignalBox((t) => {
+      // Sin identificarse no hay saludo que mandar: el otro no contesta a uno sin llave.
+      if (!this.myPublickey) throw errorWithCode('not identified yet', 'not-identified')
+      this._askHello(t)
+    })
     // La app que dijo ser cada token en su saludo (`null`: ninguna, o sea todas las de su llave).
     // Sin entrada no se sabe (un saludo de antes de 0.58.0) y no se le manda nada por un canal
     // directo en lugar de por su pubkey: el proxio podría haberlo entregado a otra conexión.
@@ -555,12 +572,15 @@ export class WebSocketProxyClient {
       this._lanQueue = this._lanQueue.then(async () => {
         let ok = false
         try { ok = await lan.sendSignal(to, payload) } catch (_) { ok = false }
-        if (!ok && decideSignal({ ...facts, proxyConnected: this._proxyOpen(), lanSendOk: false }).delivered === 'proxy') this._proxySendOne(to, payload)
+        if (!ok && decideSignal({ ...facts, proxyConnected: this._proxyOpen(), lanSendOk: false }).delivered === 'proxy') this._proxySignal(to, payload)
       })
       return
     }
-    if (decideSignal({ ...facts, lanSendOk: false }).delivered === 'proxy') this._proxySendOne(to, payload)
+    if (decideSignal({ ...facts, lanSendOk: false }).delivered === 'proxy') this._proxySignal(to, payload)
   }
+
+  /** La señal por el proxio va cerrada (signalbox.js). @param {string} to @param {any} payload */
+  _proxySignal (to, payload) { this._signals.send(to, payload, (t, p) => this._proxySendOne(t, p)) }
 
   /**
    * EMPAREJAR EN LA RED LOCAL SIN EL PROXIO (lan/invite.js; Node). Abre el canal de una
@@ -1277,7 +1297,8 @@ export class WebSocketProxyClient {
    * @param {any} payload
    * `id`: el id del MENSAJE, el mismo si se manda otra vez. Va en el aviso del buzón para que quien
    * ya lo tiene no lo vuelva a bajar (`hasMessage`).
-   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string }} [options]
+   * `ring`: el asunto del timbre ya sellado al teléfono (`{ wrap, envelope }`), que va al lado del sobre.
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string, ring?: object }} [options]
    * @returns {Promise<void>}
    */
   async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, id, ...opts } = {}) {
@@ -1344,7 +1365,7 @@ export class WebSocketProxyClient {
   /**
    * Por el proxio, por llave (en vivo si está conectado, si no a la cola), en partes si hace falta.
    * @param {string[]} list @param {any} payload @param {Measured} m
-   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, ring?: object }} [opts]
    */
   async _sendSealedByPubkey (list, payload, m, { peerEncPub, pilar = false, ...opts } = {}) {
     const partSize = m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS
@@ -1767,8 +1788,13 @@ export class WebSocketProxyClient {
     for (const t of tokens) {
       if (!t || t === this.token) continue
       this._helloSent.add(t)
-      this._proxySendOne(t, { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, app: this.app })
+      this._proxySendOne(t, { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, app: this.app, ...this._signals.hello() })
     }
+  }
+
+  /** Saluda y pide el saludo de vuelta aunque ya nos hubiera saludado. @param {string} token */
+  _askHello (token) {
+    this._proxySendOne(token, { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, app: this.app, ask: true, ...this._signals.hello() })
   }
 
   /**
@@ -1792,7 +1818,7 @@ export class WebSocketProxyClient {
       const done = (t) => { off(); clearTimeout(timer); resolve(t) }
       const off = this.on('peer_identity', (/** @type {string} */ t, /** @type {string} */ pk) => { if (samePubkey(pk, pubkey)) done(t) })
       const timer = setTimeout(() => done(null), timeoutMs)
-      this._sendByPubkeyRaw([pubkey], { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, app: this.app, ask: true }, { ephemeral: true, app })
+      this._sendByPubkeyRaw([pubkey], { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, app: this.app, ask: true, ...this._signals.hello() }, { ephemeral: true, app })
     })
   }
 
@@ -1831,16 +1857,50 @@ export class WebSocketProxyClient {
   }
 
   /**
+   * PREGUNTAR CERRADO A QUIEN SOLO SE CONOCE POR SU TOKEN (0.85.0): el testigo de un canal, el nodo
+   * de alguien. Averigua de quién es, sella la pregunta a la llave que esa identidad anunció y pide la
+   * respuesta sellada a una llave de un solo uso, que va dentro (`rek`). Quien contesta la usa así:
+   * `sendSealedTo(from, answer, { peerEncPub: msg.rek, pilar: true })`.
+   *
+   * Lanza `no-peer-identity` si esa conexión no dice quién es, `no-encpub` si no anunció llave y
+   * `timeout` si no contesta. En claro no pregunta nunca.
+   * @param {string} token
+   * @param {object} question
+   * @param {{ isReply: (payload: any) => boolean, timeoutMs?: number }} opts
+   * @returns {Promise<any>} la respuesta, ya abierta
+   */
+  async askSealed (token, question, { isReply, timeoutMs = 8000 }) {
+    const peerPubkey = await this.whoIs(token, timeoutMs)
+    if (!peerPubkey) throw errorWithCode('askSealed: that connection did not say whose it is', 'no-peer-identity')
+    const peerEncPub = await this.encPubOf(peerPubkey)
+    const reply = await makeEncKeypair()
+    const forget = this.openWith(reply.privateKey)
+    /** @type {() => void} */
+    let stop = () => {}
+    try {
+      const answered = new Promise((resolve, reject) => {
+        const off = this.on('message', (/** @type {string} */ _from, /** @type {any} */ p, /** @type {any} */ meta) => { if (meta?.sealed && isReply(p)) resolve(p) })
+        const timer = setTimeout(() => reject(errorWithCode('askSealed: no answer', 'timeout')), timeoutMs)
+        stop = () => { off(); clearTimeout(timer) }
+      })
+      answered.catch(() => {})   // si no salió, se dice eso y no «no contestó»
+      await this.sendSealedTo(token, { ...question, rek: reply.encPub }, { peerPubkey, peerEncPub, pilar: true })
+      return await answered
+    } finally { stop(); forget() }
+  }
+
+  /**
    * Olvidar un token (se fue, o se quiere volver a preguntar). Sin argumento, todos.
    * @param {string | null} [token]
    */
   forgetToken (token) {
-    if (token == null) { this._tokenPubkeys.clear(); this._helloSent.clear(); this._tokenSpeaks.clear(); this._tokenApps.clear(); this._appAsked.clear(); return }
+    if (token == null) { this._tokenPubkeys.clear(); this._helloSent.clear(); this._tokenSpeaks.clear(); this._tokenApps.clear(); this._appAsked.clear(); this._signals.forget(); return }
     this._tokenPubkeys.delete(token)
     this._helloSent.delete(token)
     this._tokenSpeaks.delete(token)
     this._tokenApps.delete(token)
     this._appAsked.delete(token)
+    this._signals.forget(token)
   }
 
   /**
@@ -1870,6 +1930,7 @@ export class WebSocketProxyClient {
       return
     }
     this._tokenPubkeys.set(from, msg.publickey)
+    this._signals.note(from, msg.sk)
     if ('app' in msg) this._tokenApps.set(from, typeof msg.app === 'string' && APP_RE.test(msg.app) ? msg.app : null)
     const speaks = new Set(Array.isArray(msg.speaks) ? msg.speaks.filter((/** @type {unknown} */ x) => typeof x === 'string').slice(0, 32) : [])
     this._tokenSpeaks.set(from, speaks)
@@ -1914,8 +1975,30 @@ export class WebSocketProxyClient {
    */
   _openEnvelope (env, meta) {
     if (this._bySealing(env)) return /** @type {import('./index.js').SealingBridge} */ (this.sealing).open(env, meta)
-    if (!this.myEncPrivateKey) throw errorWithCode('no encryption key to open a pilar envelope', 'unsealed')
-    return open(env, this.myEncPrivateKey)
+    return this._openWithMine(env)
+  }
+
+  /** Las privadas con las que se abre un sobre del pilar: la anunciada y las de `openWith`. */
+  _pilarKeys () { return [...(this.myEncPrivateKey ? [this.myEncPrivateKey] : []), ...this._openKeys] }
+
+  /** @param {any} env @returns {Promise<any>} */
+  async _openWithMine (env) {
+    const keys = this._pilarKeys()
+    if (!keys.length) throw errorWithCode('no encryption key to open a pilar envelope', 'unsealed')
+    /** @type {unknown} */
+    let last
+    for (const k of keys) { try { return await open(env, k) } catch (e) { last = e } }
+    throw last
+  }
+
+  /**
+   * Abre también lo sellado a `key` (no se anuncia: quien la conoce es a quien se le dio).
+   * @param {CryptoKey} key
+   * @returns {() => void}  deja de usarla
+   */
+  openWith (key) {
+    this._openKeys.add(key)
+    return () => { this._openKeys.delete(key) }
   }
 
   /** El «es mío» de este nodo (lo pide quien se apoya en él). @param {any} claim */
@@ -2277,27 +2360,43 @@ export class WebSocketProxyClient {
    * mayor que `sinceSeq`, de la más nueva a la más vieja. Sirve para saber si la tuya va atrás
    * sin despertar a la bóveda.
    *
-   * NO SON DE CONFIANZA por venir de aquí: el proxio solo comprobó que las selló su cuenta.
+   * EL PROXIO LAS GUARDA SELLADAS a los miembros (websocket-proxy ≥ 1.18.0, `records.js`) y se
+   * abren aquí, con las llaves de este cliente (`myEncPrivateKey`, `openWith`) o con `open` donde la
+   * llave vive en otro sitio (`open: (o) => identity.openSealedValue(o)`). La que no se puede abrir
+   * no se devuelve y se dice por el evento `error` (`record-unsealable`).
+   *
+   * NO SON DE CONFIANZA por venir de aquí: el proxio no sabe qué hay dentro.
    * Quien las use las adopta SOLO si encadenan desde la que ya tiene de confianza. Lista vacía
    * es «el proxio no tiene ninguna más nueva», no «no existe»: la bóveda sigue mandando.
    *
    * Lanza `no-acta-cache` si el proxio dice que no sabe de esto (es viejo).
    *
    * @param {string} profileId
-   * @param {{ sinceSeq?: number }} [opts]
+   * @param {{ sinceSeq?: number, open?: (o: { wrap: any, envelope: any }) => Promise<string> }} [opts]
    * @returns {Promise<object[]>}
    */
-  async getActas (profileId, { sinceSeq } = {}) {
+  async getActas (profileId, { sinceSeq, open: opener } = {}) {
     if (typeof profileId !== 'string' || !profileId) throw errorWithCode('getActas: missing profileId', 'bad-input')
     this._needActaCache()
     const res = await this._request({ type: 'acta-get', profileId, ...(Number.isInteger(sinceSeq) ? { sinceSeq } : {}) }, 'acta-get')
-    return Array.isArray(res.actas) ? res.actas : []
+    /** @type {any[]} */
+    const list = Array.isArray(res.actas) ? [...res.actas] : []
+    for (const { box } of Array.isArray(res.sealed) ? res.sealed : []) {
+      try { list.push(await openRecord(box, { encPub: this.myEncPub, open: opener || openWithKeys(this._pilarKeys()) })) } catch (e) {
+        this._emit('error', { type: 'record', code: codeOf(e) || 'record-unsealable', error: e })
+      }
+    }
+    // Lo que diga el proxio que es no cuenta: cuenta el número que trae el acta dentro.
+    return list.filter((a) => Number.isInteger(a?.seq) && (!Number.isInteger(sinceSeq) || a.seq > /** @type {number} */ (sinceSeq))).sort((a, b) => b.seq - a.seq)
   }
 
   /**
    * Le deja al proxio un acta de la cuenta, para que otros aparatos se enteren sin preguntar
    * a la bóveda. Devuelve `{ stored }`: `false` es que ya la tenía o tiene más nuevas.
-   * Lanza `bad-acta` si no la selló su cuenta y `no-acta-cache` si el proxio es viejo.
+   *
+   * VA SELLADA A SUS MIEMBROS, con la credencial de ruta al lado, que es lo que mira el proxio: solo
+   * la acepta de una conexión identificada con la llave de un miembro. Lanza `bad-acta` si no la
+   * selló su cuenta, `not-a-member` si quien la deja no lo es y `no-acta-cache` si el proxio es viejo.
    *
    * @param {object} acta
    * @returns {Promise<{ stored: boolean }>}
@@ -2305,8 +2404,33 @@ export class WebSocketProxyClient {
   async putActa (acta) {
     if (!acta || typeof acta !== 'object') throw errorWithCode('putActa: missing acta', 'bad-input')
     this._needActaCache()
+    const a = /** @type {any} */ (acta)
+    const route = this._readsRoutes() ? routeOf(a) : null
+    if (route) {
+      // A la llave que dice el acta y, si no dice ninguna (la de comunicación de una bóveda, un
+      // replicador), a la que anunció.
+      const keys = await Promise.all((a.members || []).map((/** @type {any} */ m) => m?.encPub || this.encPubOf(m?.pub).catch(() => null)))
+      const box = await sealRecord(a, keys.filter(Boolean))
+      const res = await this._request({ type: 'acta-put', route, box }, 'acta-put')
+      return { stored: res.stored === true }
+    }
+    // HASTA EL CORTE: un acta sin credencial (la selló una bóveda de antes) o un proxio de antes.
     const res = await this._request({ type: 'acta-put', acta }, 'acta-put')
     return { stored: res.stored === true }
+  }
+
+  /** ¿El proxio lee la credencial de ruta? (websocket-proxy ≥ 1.18.0) */
+  _readsRoutes () { return Array.isArray(this.caps) && this.caps.includes('route') }
+
+  /**
+   * CON QUÉ SE LE PRUEBA AL PROXIO QUE ESTA LLAVE ES DE LA CUENTA: con la credencial de ruta del
+   * acta, que no lleva nombres. Hasta el corte, sin credencial (o con un proxio de antes) va lo de
+   * siempre: el acta y el papel enteros.
+   * @param {{ cert?: any, acta?: any }} o
+   */
+  _membership ({ cert, acta }) {
+    const route = this._readsRoutes() ? routeOf(acta) : null
+    return route ? { route } : { ...(cert ? { cert } : {}), ...(acta ? { acta } : {}) }
   }
 
   _needActaCache () {
@@ -2381,13 +2505,13 @@ export class WebSocketProxyClient {
       try { env = unpack(msg) } catch (_) { return false }
       return isBinSealed(env) && this._isSealed(env.k)
     }
-    return this.sealing ? (this.sealing.isSealed(msg) || (!!this.myEncPrivateKey && isSealed(msg))) : isSealed(msg)
+    return this.sealing ? (this.sealing.isSealed(msg) || (this._pilarKeys().length > 0 && isSealed(msg))) : isSealed(msg)
   }
 
   /**
    * @param {string | string[]} toPubkeys
    * @param {any} payload
-   * @param {{ ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
+   * @param {{ ephemeral?: boolean, quiet?: boolean, app?: string, ring?: object }} [opts]
    */
   sendByPubkey (toPubkeys, payload, opts = {}) {
     if (this.requireSealed && !this._isSealed(payload)) {
@@ -2421,7 +2545,7 @@ export class WebSocketProxyClient {
         return
       }
       if (isBinSealed(env)) {
-        if (!this.sealing && !this.myEncPrivateKey) {
+        if (!this.sealing && !this._pilarKeys().length) {
           this._emit('error', { type: 'unsealed', reason: 'no_encryption_key', from })
           return
         }
@@ -2440,7 +2564,7 @@ export class WebSocketProxyClient {
       payload = env
     }
     if (this._isSealed(payload)) {
-      if (!this.sealing && !this.myEncPrivateKey) {
+      if (!this.sealing && !this._pilarKeys().length) {
         this._emit('error', { type: 'unsealed', reason: 'no_encryption_key', from })
         return
       }
@@ -2551,7 +2675,7 @@ export class WebSocketProxyClient {
   /**
    * @param {string | string[]} toPubkeys
    * @param {any} payload
-   * @param {{ ephemeral?: boolean, quiet?: boolean, app?: string, keep?: boolean }} [opts]
+   * @param {{ ephemeral?: boolean, quiet?: boolean, app?: string, keep?: boolean, ring?: object }} [opts]
    *   `keep`: es un sobre sellado y, si este aparato es CDN (`cdnStore`), se guarda (cdn.js).
    */
   _sendByPubkeyRaw (toPubkeys, payload, opts = {}) {
@@ -2563,6 +2687,9 @@ export class WebSocketProxyClient {
     }
     if (opts.ephemeral) msg.ephemeral = true
     if (opts.quiet) msg.quiet = true
+    // EL ASUNTO DEL TIMBRE, sellado al teléfono y al lado del sobre: el proxio lo pega tal cual y ya
+    // no tiene que mirar el cuerpo (websocket-proxy ≥ 1.18.0; uno anterior timbra sin asunto).
+    if (opts.ring) msg.ring = opts.ring
     // A QUÉ APP va (ruteo): el proxio timbra y entrega solo a esa app de ese aparato.
     const app = checkApp(opts.app)
     if (app) msg.app = app
@@ -2968,6 +3095,9 @@ export class WebSocketProxyClient {
     // El `token` lo da el proxio al conectar y va firmado aquí dentro: es el reto de esta
     // conexión, y por eso este sobre no necesita otro. Lo que le faltaba era decir a quién
     // se lo estamos dando.
+    // La llave de las señales, lista antes del primer saludo: la dice el saludo (signalbox.js).
+    await this._signals.ready
+    if (!this.token) throw new Error('identifyAs: not connected yet (no token)')
     const data = { op: 'identify', aud: this.audience, publickey, token: this.token, ts: Date.now() }
     const signed = await sign(data)
     const signature = typeof signed === 'string' ? signed : signed?.signature
@@ -2992,10 +3122,9 @@ export class WebSocketProxyClient {
     if (!this.inbox) msg.inbox = false
     // Lo de la cola se acusa cuando ya está en la app (proxio ≥ 1.16.0; uno anterior lo ignora).
     msg.queueAck = true
-    if (cert) msg.cert = cert // "una identidad": el proxy bindea este token también bajo tu maestra M
-    // Acta de perfil: el proxy la verifica (va firmada) y bindea también el `profileId`, así
-    // escribirle a la PERSONA llega a cualquiera de sus dispositivos. Ver acta-de-perfil.md.
-    if (acta) msg.acta = acta
+    // "Una identidad": el proxio ata este token también al `profileId`, así escribirle a la PERSONA
+    // llega a cualquiera de sus dispositivos. Ver acta-de-perfil.md.
+    Object.assign(msg, this._membership({ cert, acta }))
     const done = /** @type {Promise<{ publickey: string, queued_delivered: number }>} */ (this._request(msg, 'identified'))
     // Mi identidad en el cable, para poder decirla en el saludo sin que la app la
     // repita. Se apunta al pedirlo y no al confirmarlo: si la identificación falla,
@@ -3129,7 +3258,7 @@ export class WebSocketProxyClient {
       if (!this._tokenApps.has(t) && !this._appAsked.has(t) && this.myPublickey) {
         this._appAsked.add(t)
         this._helloSent.add(t)
-        this._proxySendOne(t, { t: HELLO_TAG, publickey: this.myPublickey, speaks: SPEAKS, app: this.app, ask: true })
+        this._askHello(t)
       }
     }
     return out
@@ -3566,7 +3695,7 @@ export class WebSocketProxyClient {
     if (self && !(Array.isArray(this.caps) && this.caps.includes('wake-self'))) throw errorWithCode('registerWake: this proxy does not support a wake for the device key (needs websocket-proxy >= 1.8.0)', 'no-wake-self-support')
     const data = { op: 'push-subscribe', publickey: publicKey, subscription: JSON.stringify({ kind: 'wake', url, ...(channel ? { channel } : {}), ...(self ? { self: true } : {}) }), ts: Date.now() }
     const signature = await normalizeSignature(sign, data)
-    const r = await this._request({ type: 'push-subscribe', data, signature, acta }, 'push-subscribed')
+    const r = await this._request({ type: 'push-subscribe', data, signature, ...this._membership({ acta }) }, 'push-subscribed')
     return { kind: 'wake', url, profile: r?.publickey || null }
   }
 
@@ -3597,6 +3726,9 @@ export class WebSocketProxyClient {
    * self-only: el target es siempre la pubkey que firma (no se puede programar
    * a terceros). One-shot (`when`) o recurrente (`cron` + `tz`).
    *
+   * `payload` (título, texto, a dónde lleva) NO SE LE MANDA AL PROXIO: se queda en este navegador y
+   * al proxio va una referencia al azar (`reminders.js`). Lanza `no-local-store` donde no hay Cache API.
+   *
    * @param {import('./index.js').SchedulePushOptions} opts
    * @returns {Promise<{ jobId:number, nextFire:number }>}
    */
@@ -3612,12 +3744,21 @@ export class WebSocketProxyClient {
       if (!Number.isFinite(fireAt)) throw new Error('schedulePush requires { when } (Date|ms) or { cron }')
       spec.fireAt = fireAt
     }
-    if (payload) spec.payload = payload
+    const ref = payload ? globalThis.crypto.randomUUID() : null
+    if (ref && payload) {
+      await keepReminder(ref, { jobId: null, once: !cron, payload })
+      spec.payload = { ref }
+    }
     // La app va firmada, como en enablePush: el recordatorio suena solo en ella (proxio ≥ 1.9.0;
     // uno más viejo la ignora y suena en todas, como antes).
     const data = { op: 'schedule-push', publickey: publicKey, spec: JSON.stringify(spec), ts: Date.now(), ...this._appField() }
     const signature = await normalizeSignature(sign, data)
-    const res = await this._request({ type: 'schedule-push', data, signature }, 'push-scheduled')
+    let res
+    try { res = await this._request({ type: 'schedule-push', data, signature }, 'push-scheduled') } catch (e) {
+      if (ref) await dropReminder(ref)
+      throw e
+    }
+    if (ref && payload) await keepReminder(ref, { jobId: res.jobId, once: !cron, payload })
     return { jobId: res.jobId, nextFire: res.nextFire }
   }
 
@@ -3630,6 +3771,7 @@ export class WebSocketProxyClient {
     const data = { op: 'cancel-push', publickey: publicKey, jobId, ts: Date.now() }
     const signature = await normalizeSignature(sign, data)
     const res = await this._request({ type: 'cancel-push', data, signature }, 'push-canceled')
+    await forgetReminder(jobId)
     return res.jobId
   }
 
@@ -3643,7 +3785,11 @@ export class WebSocketProxyClient {
     const data = { op: 'list-pushes', publickey: publicKey, ts: Date.now() }
     const signature = await normalizeSignature(sign, data)
     const res = await this._request({ type: 'list-pushes', data, signature }, 'push-list')
-    return res.jobs || []
+    // Lo que dice cada uno está aquí; el proxio solo tiene la referencia.
+    return Promise.all((res.jobs || []).map(async (/** @type {any} */ j) => {
+      const mine = typeof j.payload?.ref === 'string' ? await readReminder(j.payload.ref) : null
+      return mine ? { ...j, payload: mine.payload } : j
+    }))
   }
 
   /**
@@ -3998,18 +4144,12 @@ export class WebSocketProxyClient {
     if (typeof from === 'string' && from && typeof from_publickey === 'string' && from_publickey && !this._tokenPubkeys.has(from)) {
       this._tokenPubkeys.set(from, from_publickey)
     }
-    if (this._rtc && parsed && parsed.t === RTC_TAG) {
-      // En Node la implementación se carga perezosa: una oferta que llega antes la necesita.
-      const rtc = this._rtc
-      if (resolvePeerConnection()) rtc.handleIncoming(from, parsed)
-      else this._prepareWebRTC().then(() => rtc.handleIncoming(from, parsed)).catch(() => {})
+    // Las señales del canal directo no suben a la app: cerradas, o en claro de un cliente de antes.
+    if (parsed && parsed.t === SIGNAL_TAG) {
+      this._signals.receive(from, parsed, (f, body) => { this._onSignal(f, body) })
       return
     }
-    // La señalización del Bluetooth tampoco sube a la app, haya Bluetooth o no.
-    if (parsed && parsed.t === BLE_TAG) {
-      this._ble?.handleIncoming(from, parsed)
-      return
-    }
+    if (this._onSignal(from, parsed)) return
     // El saludo se atiende AQUÍ, antes de `_deliver`: es del transporte y no sube a
     // la app, así que `requireSealed` no lo ve pasar ni tiene que hacerle una
     // excepción.
@@ -4062,6 +4202,23 @@ export class WebSocketProxyClient {
       this._ackTimer = null
       try { this._sendRaw({ type: 'queue-ack', ids }) } catch (_) { /* sin conexión: el proxio lo entrega otra vez */ }
     }, 50)
+  }
+
+  /** Una señal de WebRTC o de Bluetooth. @param {string} from @param {any} parsed @returns {boolean} si lo era */
+  _onSignal (from, parsed) {
+    if (this._rtc && parsed && parsed.t === RTC_TAG) {
+      // En Node la implementación se carga perezosa: una oferta que llega antes la necesita.
+      const rtc = this._rtc
+      if (resolvePeerConnection()) rtc.handleIncoming(from, parsed)
+      else this._prepareWebRTC().then(() => rtc.handleIncoming(from, parsed)).catch(() => {})
+      return true
+    }
+    // La señalización del Bluetooth tampoco sube a la app, haya Bluetooth o no.
+    if (parsed && parsed.t === BLE_TAG) {
+      this._ble?.handleIncoming(from, parsed)
+      return true
+    }
+    return false
   }
 
   /** ¿Conectado al proxio? Una sola fuente: la lee `_sendRaw` y la escalera (route.decision.js). */

@@ -16,6 +16,9 @@
  * grupo, para que un paquete de un canal nunca caiga en el otro.
  */
 import { GROUP, sealEntry, unpack, tagFor } from './signals.js'
+import { inviteKeys } from '../invite-seal.js'
+
+export { inviteKeys }
 
 export const INVITE_PORT = 47769
 const WINDOW_MS = 10 * 60_000
@@ -33,26 +36,10 @@ const DONE_MS = 60_000
 /** Ventana del antirrepetición: un paquete que llega desordenado vale si no se vio y no es tan viejo. */
 const REPLAY_WINDOW = 4096
 
-const enc = new TextEncoder()
 const dec = new TextDecoder()
 const subtle = () => globalThis.crypto.subtle
 /** @param {Uint8Array} a */
 const hex = (a) => Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('')
-
-/**
- * Las llaves del canal de una invitación, por sentido.
- * @param {string} secret el `sn` de la invitación
- * @returns {Promise<{ host: { aes: CryptoKey, mac: CryptoKey }, guest: { aes: CryptoKey, mac: CryptoKey } }>}
- */
-export async function inviteKeys (secret) {
-  const base = await subtle().importKey('raw', enc.encode(String(secret)), 'HKDF', false, ['deriveKey'])
-  const hk = (/** @type {string} */ info) => ({ name: 'HKDF', hash: 'SHA-256', salt: enc.encode('dotrino-lan-invite-v1'), info: enc.encode(info) })
-  const dir = async (/** @type {string} */ from) => ({
-    aes: await subtle().deriveKey(hk(`aes|${from}`), base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']),
-    mac: await subtle().deriveKey(hk(`tag|${from}`), base, { name: 'HMAC', hash: 'SHA-256', length: 256 }, false, ['sign'])
-  })
-  return { host: await dir('host'), guest: await dir('guest') }
-}
 
 /**
  * @typedef {{ addr: string, port: number, lastN: number, parts: Map<string, { of: number, got: Map<number, string>, at: number }>, done: Map<string, number>, seen: Set<number> }} Remote

@@ -27,7 +27,9 @@ const VERSION = 1
  * @typedef {{
  *   wrapForMember (args: { cek: string, memberEncPub: string }): Promise<any>,
  *   openWrap (args: { wrap: any, myEncPrivateKey: CryptoKey | import('./index.js').ExternalEncKey }): Promise<string>,
- *   makeContentKey?: () => Promise<string>,
+ *   makeContentKey: () => Promise<string>,
+ *   encryptWithCek (args: { cek: string, gen: number, plaintext: string }): Promise<{ iv: string, ct: string }>,
+ *   decryptWithCek (args: { cek: string, envelope: { iv: string, ct: string } }): Promise<string>,
  *   encryptBytesWithCek?: (args: { cek: string, bytes: Uint8Array }) => Promise<{ iv: Uint8Array, ct: Uint8Array }>,
  *   decryptBytesWithCek?: (args: { cek: string, iv: Uint8Array, ct: Uint8Array }) => Promise<Uint8Array>,
  * }} SealingPrimitives
@@ -49,6 +51,9 @@ async function crypto_ () {
   }
   return primitives
 }
+
+/** Las primitivas del pilar de identidad, para las otras piezas de este paquete (`records.js`). */
+export const sealingPrimitives = crypto_
 
 /**
  * Inject the primitives instead of resolving `@dotrino/identity` (bundlers, tests).

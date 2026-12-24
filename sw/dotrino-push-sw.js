@@ -24,11 +24,24 @@ const DEFAULT_URL = '/'
 // app, y un nombre global de más chocaría con los suyos.
 
 ;/** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).addEventListener('push', (event) => {
-  /** @type {{ title?: string, body?: string, tag?: string, url?: string, account?: string }} */
+  /** @type {{ title?: string, body?: string, tag?: string, url?: string, account?: string, ref?: string }} */
   let payload = {}
   try { payload = event.data ? event.data.json() : {} } catch (_) { payload = {} }
 
   event.waitUntil((async () => {
+    // UN RECORDATORIO (src/reminders.js): lo que dice está en este navegador, no en el timbre.
+    if (typeof payload.ref === 'string') {
+      try {
+        const key = '/__dotrino-reminder/' + encodeURIComponent(payload.ref)
+        const kept = await caches.open('dotrino-reminders')
+        const found = await kept.match(key)
+        if (found) {
+          const r = await found.json()
+          payload = { ...payload, ...r.payload }
+          if (r.once) await kept.delete(key)
+        }
+      } catch (e) { console.warn('[dotrino-push] reminder:', e) }
+    }
     // QUÉ CUENTA TIENE ALGO ESPERANDO (src/waiting.js): queda apuntado aunque no haya ventana, o el
     // aviso se descarte, y la app lo enseña en su selector de cuentas.
     if (payload.account) {

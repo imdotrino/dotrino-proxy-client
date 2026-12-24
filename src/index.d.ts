@@ -23,6 +23,8 @@ export interface WebSocketProxyClientOptions {
   requireSealed?: boolean
   /** My encryption private key, to open what is sealed to me (headless devices). */
   myEncPrivateKey?: CryptoKey | ExternalEncKey
+  /** Other private keys that also open pilar envelopes; never announced (0.85.0). */
+  openWith?: Array<CryptoKey | ExternalEncKey>
   /**
    * My PUBLIC encryption key. With it set, `identify` announces it (signed) so anyone who
    * knows my pubkey can seal to me without ever having paired.
@@ -293,7 +295,7 @@ export interface SchedulePushOptions {
   cron?: string
   /** Timezone IANA para el cron (ej. 'America/Argentina/Buenos_Aires'). */
   tz?: string
-  /** Datos extra opcionales para la notificación (ej. { title }). */
+  /** Lo que dice la notificación (`title`, `body`, `url`, `tag`). Se queda en este navegador: al proxio solo va una referencia. */
   payload?: Record<string, unknown>
 }
 
@@ -411,7 +413,7 @@ export class WebSocketProxyClient {
     toPubkeys: string | string[],
     payload: any,
     /** `ephemeral`: dropped if the recipient is offline. `quiet`: queued, but no push ring. */
-    opts?: { ephemeral?: boolean; quiet?: boolean; app?: string }
+    opts?: { ephemeral?: boolean; quiet?: boolean; app?: string; /** The ring's subject, already sealed to the phone (`{ wrap, envelope }`): it travels next to the envelope (0.85.0). */ ring?: object }
   ): void
   /**
    * Seal towards each recipient's encryption key and send by pubkey.
@@ -425,7 +427,7 @@ export class WebSocketProxyClient {
   sendSealed (
     toPubkeys: string | string[],
     payload: any,
-    opts?: { peerEncPub?: string; ephemeral?: boolean; quiet?: boolean; app?: string; /** The MESSAGE's id, the same on every resend: who already has it does not download it again (0.71.0). */ id?: string; /** Seal with the pilar's own envelope even when an app `sealing` is plugged in (0.47.0). */ pilar?: boolean }
+    opts?: { peerEncPub?: string; ephemeral?: boolean; quiet?: boolean; app?: string; /** The ring's subject, already sealed to the phone: it travels next to the envelope (0.85.0). */ ring?: object; /** The MESSAGE's id, the same on every resend: who already has it does not download it again (0.71.0). */ id?: string; /** Seal with the pilar's own envelope even when an app `sealing` is plugged in (0.47.0). */ pilar?: boolean }
   ): Promise<void>
   /**
    * Seal and send BY TOKEN (which is what peers in a room use, and the only route that
@@ -459,7 +461,7 @@ export class WebSocketProxyClient {
   /** An identity's encryption key, verified. Never returns null: it resolves or throws. */
   encPubOf (publickey: string): Promise<string>
   /** Las actas de esa cuenta que guarda el proxio con `seq` > `sinceSeq` (websocket-proxy ≥ 1.10.0). No son de confianza por venir de aquí: se adoptan solo si encadenan. */
-  getActas (profileId: string, opts?: { sinceSeq?: number }): Promise<object[]>
+  getActas (profileId: string, opts?: { sinceSeq?: number; open?: (o: { wrap: any; envelope: any }) => Promise<string> }): Promise<object[]>
   /** Le deja al proxio un acta de la cuenta; `stored:false` = ya la tenía o tiene más nuevas. */
   putActa (acta: object): Promise<{ stored: boolean }>
   /** Take in a key that already comes signed by its owner (from an invite, a channel). */
@@ -472,10 +474,14 @@ export class WebSocketProxyClient {
    * answers once, and `peer_identity` fires on both.
    */
   helloTo (to: string | string[]): void
+  /** Also opens what is sealed to `key`, which is never announced (0.85.0). Returns how to stop using it. */
+  openWith (key: CryptoKey): () => void
   /** Whose this token is, if anybody has said so. Null means «not yet». */
   pubkeyOfToken (token: string): string | null
   /** Whose this token is, asking it (helloTo) when nobody said yet. null if it did not answer in time. */
   whoIs (token: string, timeoutMs?: number): Promise<string | null>
+  /** Asks someone known only by token, sealed; the answer comes back sealed to the `rek` inside (0.85.0). */
+  askSealed (token: string, question: object, opts: { isReply: (payload: any) => boolean, timeoutMs?: number }): Promise<any>
   /**
    * Whether the other side said in its greeting that it understands `feature` (0.36.0;
    * `binary` and `parts`). Null means it has not greeted yet. Takes a token or a pubkey.
@@ -600,6 +606,14 @@ export function seal (message: any, peerEncPub: string): Promise<any>
 export interface ExternalEncKey { external: true, deriveBits (peerPubJwk: string): Promise<ArrayBuffer> }
 /** Open a message sealed to me with my own encryption private key. */
 export function open (envelope: any, myEncPrivateKey: CryptoKey | ExternalEncKey): Promise<any>
+
+/** Keys derived from a pairing invitation's `sn`, one per direction (0.85.0). */
+export function inviteKeys (secret: string): Promise<{ host: { aes: CryptoKey, mac: CryptoKey }, guest: { aes: CryptoKey, mac: CryptoKey } }>
+/** Seals a pairing greeting with the invitation; `role` is who speaks. */
+export function sealInvite (secret: string, role: 'host' | 'guest', payload: unknown): Promise<{ v: number, invite: { iv: string, ct: string } }>
+/** Opens what `role` sealed with that invitation; `null` when it is not from it. */
+export function openInvite (secret: string, role: 'host' | 'guest', envelope: any): Promise<any>
+export function isInviteSealed (m: any): boolean
 /** Is this the pillar's sealed envelope? */
 export function isSealed (message: any): boolean
 /** A durable encryption keypair for a headless device. */
