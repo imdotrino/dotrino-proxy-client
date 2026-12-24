@@ -42,7 +42,6 @@ let primitives = null
 async function crypto_ () {
   if (primitives) return primitives
   try {
-    // @ts-expect-error -- `@dotrino/identity/content` no publica declaraciones de tipos (dependencia).
     primitives = /** @type {SealingPrimitives} */ (await import('@dotrino/identity/content'))
   } catch (e) {
     throw new Error(

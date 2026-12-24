@@ -20,6 +20,10 @@ export class SignalBox {
     this._ask = ask
     /** token → quién espera su saludo @type {Map<string, (sk: string | null | undefined) => void>} */
     this._waiting = new Map()
+    /** La espera en curso de cada token, una para todas sus señales @type {Map<string, Promise<string | null | undefined>>} */
+    this._asking = new Map()
+    /** Cambia al soltar: lo encolado antes ya no sale */
+    this._gen = 0
     /** Mi mitad pública; `null` hasta que está lista, o si aquí no se puede sellar. @type {string | null} */
     this.pub = null
     /** @type {CryptoKey | null} */
@@ -53,12 +57,24 @@ export class SignalBox {
   async _keyOf (token) {
     const known = this._peers.get(token)
     if (known !== undefined) return known
-    return new Promise((resolve) => {
-      const done = (/** @type {string | null | undefined} */ k) => { clearTimeout(timer); this._waiting.delete(token); resolve(k) }
+    const pending = this._asking.get(token)
+    if (pending) return pending
+    /** @type {Promise<string | null | undefined>} */
+    const asking = new Promise((resolve) => {
+      const done = (/** @type {string | null | undefined} */ k) => { clearTimeout(timer); this._waiting.delete(token); this._asking.delete(token); resolve(k) }
       const timer = setTimeout(() => done(undefined), ASK_MS)
       this._waiting.set(token, done)
       try { this._ask(token) } catch (_) { done(null) }
     })
+    // Si contestó dentro de `ask`, ya no hay espera que compartir.
+    if (this._waiting.has(token)) this._asking.set(token, asking)
+    return asking
+  }
+
+  /** Suelta las esperas y descarta lo que no haya salido: el cliente se cierra. */
+  release () {
+    this._gen++
+    for (const done of [...this._waiting.values()]) done(undefined)
   }
 
   /** @param {string | null} [token] */
@@ -70,9 +86,15 @@ export class SignalBox {
    * @param {string} to @param {any} payload @param {(to: string, payload: any) => void} send
    */
   send (to, payload, send) {
+    const gen = this._gen
+    // La llave se pide al encolar, no al llegar el turno: así una que no llegó vale para todas las
+    // señales que esperaban, y no hay una espera detrás de otra.
+    const asked = this.ready.then(() => (this.pub && gen === this._gen ? this._keyOf(to) : null))
     const turn = (this._out.get(to) || Promise.resolve()).then(async () => {
-      await this.ready
-      const sk = this.pub ? await this._keyOf(to) : null
+      const answer = await asked
+      if (gen !== this._gen) return
+      // Lo que se sepa AHORA manda: a un par del que se sabe la llave no le sale nada en claro.
+      const sk = this.pub ? (this._peers.get(to) || answer) : null
       if (sk === undefined) return   // no hay nadie: una señal sin saludo no se manda en claro
       if (!sk) return send(to, payload)
       const { v, sealed } = await seal({ sk: this.pub, body: payload }, sk)

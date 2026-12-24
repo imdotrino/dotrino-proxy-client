@@ -580,7 +580,7 @@ export class WebSocketProxyClient {
   }
 
   /** La señal por el proxio va cerrada (signalbox.js). @param {string} to @param {any} payload */
-  _proxySignal (to, payload) { this._signals.send(to, payload, (t, p) => this._proxySendOne(t, p)) }
+  _proxySignal (to, payload) { if (!this._closed) this._signals.send(to, payload, (t, p) => this._proxySendOne(t, p)) }
 
   /**
    * EMPAREJAR EN LA RED LOCAL SIN EL PROXIO (lan/invite.js; Node). Abre el canal de una
@@ -922,6 +922,7 @@ export class WebSocketProxyClient {
     for (const inv of this._invites) inv.stop()
     this._invites.clear()
     if (this._rtc) this._rtc.closeAll()
+    this._signals.release()
     if (this._ble) this._ble.stop().catch(() => {})
     if (this._local) this._local.stop().catch(() => {})
     if (this.ws) {
@@ -2216,7 +2217,6 @@ export class WebSocketProxyClient {
     /** @type {any} */
     let lib
     try {
-      // @ts-expect-error -- `@dotrino/identity/assertion` es dependencia par del pilar, como `content`.
       lib = await import('@dotrino/identity/assertion')
     } catch (e) {
       this._emit('error', { type: 'superpeer', code: 'no-identity-assertion', error: e })
