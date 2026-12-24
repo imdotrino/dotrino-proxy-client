@@ -32,6 +32,8 @@ export interface WebSocketProxyClientOptions {
   myEncPub?: string
   /** Delegate sealing to the vault (browser apps, where the private key is not here). */
   sealing?: SealingBridge
+  /** What each content deserves in the ring. `@dotrino/profile/friends` sets it; without it, every ring is as before. */
+  ringMark?: RingMarkFn
   /**
    * Answer "what is this identity's encryption key?" locally when it is already known —
    * an app holding the profile's acta plugs `memberEncPub(acta, pub)` in here. Returning
@@ -141,9 +143,30 @@ export interface SealingBridge {
   isSealed (message: any): boolean
   /** The encryption key of whoever sealed it; delivered as `meta.senderEncPub`. */
   senderOf? (envelope: any): string | null
+  /** Seal a text for ONE encryption key with mine, and say which is mine (the ring's mark, inner layer). */
+  sealText? (text: string, encPub: string): Promise<{ from: string, sealed: any }>
+  /** Open what `sealText` of `from` made for me. */
+  openText? (from: string, sealed: any): Promise<string>
+  /** Open what was sealed to my key with an ephemeral one (`{ wrap, envelope }`). */
+  openValue? (o: { wrap: any, envelope: any }): Promise<string>
   /** The profile transport of the identity (identity ≥ 0.143.0); the client uses it when none is given. */
   transport?: ProfileTransport
 }
+
+/**
+ * What a ring is about, sealed to the device that receives it. `msg`: message `m` (of chat `c`, when one
+ * of my devices speaks for several people); `req`: a contact request; `none`: nothing to announce, so it
+ * is sent `quiet`; `seen`: read already on another device of mine. `c` and `m`: 1 to 64 visible ASCII.
+ */
+export interface RingMark { k: 'msg' | 'req' | 'none' | 'seen'; c?: string; m?: string; /** when, in ms */ t?: number }
+/** `null`: ring as always, without a mark. `app`: the app the message goes to. */
+export type RingMarkFn = (payload: any, ctx: { app: string | null }) => RingMark | null
+/** Bytes of a mark in the clear, always. */
+export const RING_MARK_PAD: number
+/** The most the proxy copies into a ring. */
+export const RING_SEALED_MAX: number
+/** Can this id travel in a mark? */
+export function isMarkId (id: unknown): boolean
 
 /** The signed statement that binds an encryption key to an identity. */
 export interface EncPubStatement {
@@ -441,7 +464,8 @@ export class WebSocketProxyClient {
   sendSealedTo (
     toTokens: string | string[],
     payload: any,
-    opts?: { peerPubkey?: string; peerEncPub?: string; /** As in `sendSealed` (0.71.0). */ id?: string; /** Seal with the pilar's own envelope even when an app `sealing` is plugged in (0.47.0). */ pilar?: boolean }
+    /** `quiet`, `app` and `ring` count when the token turns out dead and the message goes to the queue by pubkey. */
+    opts?: { peerPubkey?: string; peerEncPub?: string; quiet?: boolean; app?: string; ring?: object; /** As in `sendSealed` (0.71.0). */ id?: string;/** Seal with the pilar's own envelope even when an app `sealing` is plugged in (0.47.0). */ pilar?: boolean }
   ): Promise<void>
   /**
    * Send BY TOKEN something the app already encrypted itself (its own session channel).
@@ -474,6 +498,10 @@ export class WebSocketProxyClient {
    * answers once, and `peer_identity` fires on both.
    */
   helloTo (to: string | string[]): void
+  /** What each content deserves in the ring (see the option). */
+  ringMark: RingMarkFn | null
+  /** Open the `sealed` of a ring, with no network. Throws when it is not for me. `from`: the encryption key that made it; who that is, the address book says. */
+  openRing (sealed: string): Promise<{ mark: Required<RingMark>, from: string }>
   /** Also opens what is sealed to `key`, which is never announced (0.85.0). Returns how to stop using it. */
   openWith (key: CryptoKey): () => void
   /** Whose this token is, if anybody has said so. Null means «not yet». */

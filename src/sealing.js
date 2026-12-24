@@ -142,7 +142,7 @@ export function isSealed (msg) {
  *
  * @param {any} identity cualquiera de los dos dialectos
  * @param {{ app?: string }} [opts]
- * @returns {Required<Omit<import('./index.js').SealingBridge, 'transport'>> & Pick<import('./index.js').SealingBridge, 'transport'>}
+ * @returns {Required<Omit<import('./index.js').SealingBridge, 'transport' | 'openValue'>> & Pick<import('./index.js').SealingBridge, 'transport' | 'openValue'>}
  */
 export function identitySealing (identity, { app = 'dotrino' } = {}) {
   // El dialecto se decide UNA vez, por lo que el objeto expone, y no por el resultado de
@@ -198,6 +198,13 @@ export function identitySealing (identity, { app = 'dotrino' } = {}) {
      */
     /** @param {any} env */
     senderOf: (env) => (typeof env?.from === 'string' ? env.from : null),
+    // LA MARCA DEL TIMBRE (ring-mark.js): el mismo sobre, pero para UNA llave (sin `publickey`, que
+    // lo expandiría a todos los aparatos de la tarjeta y cambiaría su tamaño).
+    /** @param {string} text @param {string} encPub */
+    sealText: async (text, encPub) => ({ from: await myEncPub(), sealed: await identity.encrypt([{ encryptionPubkey: encPub }], text) }),
+    openText: openEnvelope,
+    // Lo sellado con llave efímera (`{ wrap, envelope }`): solo la identidad que sabe abrirlo.
+    ...(typeof identity.openSealedValue === 'function' ? { openValue: (/** @type {any} */ o) => identity.openSealedValue(o) } : {}),
     /** @param {any} m */
     isSealed: (m) => !!m && m.app === app && !!m.sealed,
     // EL TRANSPORTE DEL PERFIL viaja con la identidad (identity ≥ 0.143.0): el cliente lo toma de

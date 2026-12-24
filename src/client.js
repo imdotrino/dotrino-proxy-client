@@ -16,6 +16,7 @@ import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, isPartsAsk, readPartsAsk, PARTS_ASK_TAG, SentParts, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, isPacked, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
+import { sealRingMark, openRingMark } from './ring-mark.js'
 import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, NODES_CHANNEL, NODE_APP, MAX_NODES, NODE_PENALTY_MS, NODE_CLAIM_REQ_TAG, NODE_CLAIM_TAG, checkNodeClaim, isRelay, isRelayAck, makeRelay, checkRelay, makeAck, checkAck } from './superpeer.js'
 import { CDN_TAG, CDN_MAX_HASHES, CDN_RELAY_MAX_BYTES, wireHash, cdnHashes, recipientKey, wrapKeyOf, sealedFor } from './cdn.js'
 
@@ -57,6 +58,7 @@ const STEP_SKIP_MS = 10 * 60 * 1000
 /**
  * @typedef {{ payload: any, m: Measured, opts: any, step: number, pks: Set<string>, at: number }} BigSent
  */
+/** @typedef {import('./index.js').RingMark} RingMark */
 
 /** @typedef {import('./index.js').WebSocketProxyClientOptions} WebSocketProxyClientOptions */
 /** @typedef {import('./index.js').SignFn} SignFn */
@@ -84,7 +86,12 @@ const STEP_SKIP_MS = 10 * 60 * 1000
 /**
  * Un mensaje por token que, si el token murió, sale por pubkey (`_tokenFailed`).
  * @typedef {{ token: string, envelope: any, peerPubkey: string,
- *   timer: ReturnType<typeof setTimeout>, queueFallback: boolean, app: string | null }} TokenWatch
+ *   timer: ReturnType<typeof setTimeout>, queueFallback: boolean, app: string | null, ringing: Ringing | null }} TokenWatch
+ */
+/**
+ * CÓMO TIMBRA un mensaje si sale por pubkey (`_ringing`): callado, con su marca, o como siempre. La
+ * marca se sella la primera vez que se pide, y las partes de un mensaje comparten la misma.
+ * @typedef {() => ({ quiet?: true, ring?: object } | Promise<{ quiet?: true, ring?: object }>)} Ringing
  */
 /**
  * Un mensaje medido para sus topes: su paquete si lleva bytes, su JSON si no.
@@ -309,6 +316,14 @@ export class WebSocketProxyClient {
      * @type {import('./index.js').SealingBridge | null}
      */
     this.sealing = options.sealing || null
+
+    /**
+     * LA MARCA DEL TIMBRE DE CADA CONTENIDO (ring-mark.js). La pone la app o su libreta de amigos,
+     * que saben qué es cada mensaje; el transporte no. `none` sale callado (`quiet`), lo demás lleva
+     * su marca sellada, y `null` es «timbra como siempre». Sin esto, todo como siempre.
+     * @type {import('./index.js').RingMarkFn | null}
+     */
+    this.ringMark = options.ringMark || null
 
     // Heartbeat de aplicación: el WebSocket del browser NO expone ping/pong de
     // protocolo, así que mandamos `{type:'ping'}` y esperamos cualquier tráfico
@@ -969,6 +984,7 @@ export class WebSocketProxyClient {
     // sin enterarse — la garantía perdida en silencio, que es la peor forma de
     // perderla.
     if (options.sealing) this.sealing = options.sealing
+    if (options.ringMark) this.ringMark = options.ringMark
     // El transporte del perfil: el que se pasa, o el que trae el sellado de la identidad.
     if (options.transport) this.setTransport(options.transport)
     else if (options.sealing?.transport && !this._transport) this.setTransport(options.sealing.transport)
@@ -1299,10 +1315,13 @@ export class WebSocketProxyClient {
    * `id`: el id del MENSAJE, el mismo si se manda otra vez. Va en el aviso del buzón para que quien
    * ya lo tiene no lo vuelva a bajar (`hasMessage`).
    * `ring`: el asunto del timbre ya sellado al teléfono (`{ wrap, envelope }`), que va al lado del sobre.
-   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string, ring?: object }} [options]
+   * `about`: interno, el mensaje del que habla este (el aviso del buzón lleva la marca de lo que avisa).
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string, ring?: object, about?: any }} [options]
    * @returns {Promise<void>}
    */
   async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, id, ...opts } = {}) {
+    // Por un token también se dice cómo timbra: si está muerto, el mensaje acaba en la cola.
+    const how = { quiet: opts.quiet, ephemeral: opts.ephemeral, app: opts.app, ring: opts.ring, about: opts.about }
     const list = Array.isArray(toPubkeys) ? toPubkeys : [toPubkeys]
     await this._openLocal(list)
     // LO QUE PASA DE UNA PARTE DEL PROXIO (768 KB) se decide destinatario a destinatario con la
@@ -1326,7 +1345,7 @@ export class WebSocketProxyClient {
       if (bad) throw this._routeError(/** @type {any} */ (bad), m)
       const ok = /** @type {Array<{ pk: string, token: string | null, route: string, seen?: string | null }>} */ (/** @type {unknown} */ (routes))
       // Por su token (canal directo o el proxio en vivo); ya se esperó al directo: no se espera otra vez.
-      for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar, id, waited: true })
+      for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { ...how, peerPubkey: r.pk, peerEncPub, pilar, id, waited: true })
       // Los que van por el buzón comparten UNA subida: a cada uno solo le va el aviso.
       const byMailbox = ok.filter((r) => r.route === 'mailbox')
       if (byMailbox.length) await this._sendViaMailbox(byMailbox.map((r) => r.pk), payload, m, { peerEncPub, pilar, id, ...opts }, 0, Object.fromEntries(byMailbox.map((r) => [r.pk, /** @type {any} */ (r).seen || null])))
@@ -1354,7 +1373,7 @@ export class WebSocketProxyClient {
       if (t && r.route !== 'proxy') viaDirect.push([pk, t])
       else if (r.upgrade) this._upgradeDirect(this._knownTokensOf(pk))
     }
-    for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar, id })
+    for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { ...how, peerPubkey: pk, peerEncPub, pilar, id })
     if (viaDirect.length === list.length) return
     if (viaDirect.length) return this.sendSealed(list.filter((pk) => !viaDirect.some(([d]) => d === pk)), payload, { peerEncPub, pilar, id, ...opts })
     // La escalera dijo superpar: por él; si no puede, al proxio.
@@ -1366,9 +1385,9 @@ export class WebSocketProxyClient {
   /**
    * Por el proxio, por llave (en vivo si está conectado, si no a la cola), en partes si hace falta.
    * @param {string[]} list @param {any} payload @param {Measured} m
-   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, ring?: object }} [opts]
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, ring?: object, about?: any }} [opts]
    */
-  async _sendSealedByPubkey (list, payload, m, { peerEncPub, pilar = false, ...opts } = {}) {
+  async _sendSealedByPubkey (list, payload, m, { peerEncPub, pilar = false, about, ...opts } = {}) {
     const partSize = m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS
     const pieces = m.len <= partSize ? [m.bin ? m.whole : payload]
       : m.bin ? splitBinParts(m.whole, partSize) : splitParts(m.whole, partSize)
@@ -1377,7 +1396,8 @@ export class WebSocketProxyClient {
     // sabe de quién es (se emparejaron), y un sobre vale para todos los destinatarios.
     if (peerEncPub) {
       const sealPiece = await this._sealerFor(m.bin, peerEncPub, list.length === 1 ? list[0] : undefined, pilar)
-      for (const piece of pieces) this._sendByPubkeyRaw(list, await sealPiece(piece), { ...opts, keep: true })
+      const how = { ...opts, ...await this._ringing(about ?? payload, peerEncPub, opts)?.(), keep: true }
+      for (const piece of pieces) this._sendByPubkeyRaw(list, await sealPiece(piece), how)
       return
     }
     // Sin ella, se averigua. UNA ENVOLTURA POR DESTINATARIO: cada uno tiene su llave, así
@@ -1389,8 +1409,47 @@ export class WebSocketProxyClient {
     const keys = await Promise.all(list.map(async (pk) => [pk, await this.encPubOf(pk)]))
     for (const [pk, encPub] of keys) {
       const sealPiece = await this._sealerFor(m.bin, encPub, pk, pilar)
-      for (const piece of pieces) this._sendByPubkeyRaw([pk], await sealPiece(piece), { ...opts, keep: true })
+      const how = { ...opts, ...await this._ringing(about ?? payload, encPub, opts)?.(), keep: true }
+      for (const piece of pieces) this._sendByPubkeyRaw([pk], await sealPiece(piece), how)
     }
+  }
+
+  /**
+   * CÓMO TIMBRA ESTE MENSAJE si acaba saliendo por pubkey. `null`: como siempre. Lo que pidió quien
+   * llama manda (`quiet`, o un `ring` ya sellado); si no, lo que diga `ringMark` del contenido.
+   * Si la marca no se puede sellar, el mensaje sale igual sin ella y se escribe en el registro.
+   * @param {any} payload @param {string} encPub
+   * @param {{ quiet?: boolean, ephemeral?: boolean, app?: string | null, ring?: object }} o
+   * @returns {Ringing | null}
+   */
+  _ringing (payload, encPub, { quiet, ephemeral, app, ring }) {
+    if (quiet) return () => ({ quiet: true })
+    if (ring) return () => ({ ring })
+    // Lo efímero no se encola ni timbra: no hay a qué ponerle marca.
+    if (ephemeral || !this.ringMark) return null
+    const failed = (/** @type {unknown} */ e) => { console.warn('[proxy-client] ring mark not sealed, the message goes without it:', codeOf(e) || '', /** @type {Error} */ (e)?.message || e); return {} }
+    /** @type {RingMark | null} */
+    let mark
+    try { mark = this.ringMark(payload, { app: app || null }) } catch (e) { failed(e); return null }
+    if (!mark) return null
+    if (mark.k === 'none') return () => ({ quiet: true })
+    const { k, c, m, t = Date.now() } = mark
+    /** @type {Promise<{ ring?: object }> | null} */
+    let sealed = null
+    return () => (sealed ||= sealRingMark({ k, c, m, t }, /** @type {import('./index.js').SealingBridge} */ (this.sealing), encPub).then((r) => ({ ring: r }), failed))
+  }
+
+  /**
+   * ABRE EL `sealed` DE UN TIMBRE con lo que tenga este cliente (la identidad de la app o su llave).
+   * Sin red. Lanza si no es para mí o no es una marca. `from` es la llave de cifrado de quien la
+   * selló: quién es lo dice la libreta (`friends.readRing`), no la marca.
+   * @param {string} sealed
+   * @returns {Promise<{ mark: Required<RingMark>, from: string }>}
+   */
+  openRing (sealed) {
+    const b = this.sealing
+    if (typeof b?.openText !== 'function') return Promise.reject(errorWithCode('openRing: this sealing cannot open a ring mark', 'no-ring-sealing'))
+    return openRingMark(sealed, { openValue: b.openValue || openWithKeys(this._pilarKeys()), openText: b.openText })
   }
 
   /**
@@ -1404,9 +1463,9 @@ export class WebSocketProxyClient {
    *
    * @param {string|string[]} toTokens
    * @param {any} payload
-   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean, id?:string, waited?:boolean, noStores?:boolean }} [opts]  `id`: como en `sendSealed`; `waited`: interno, ya se esperó al canal directo; `noStores`: interno, ni túnel ni buzón (ya fallaron)
+   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean, id?:string, quiet?:boolean, ephemeral?:boolean, app?:string, ring?:object, about?:any, waited?:boolean, noStores?:boolean }} [opts]  `id`, `quiet`, `app`, `ring`: como en `sendSealed`, para cuando el token murió y sale por la pubkey; `waited`: interno, ya se esperó al canal directo; `noStores`: interno, ni túnel ni buzón (ya fallaron)
    */
-  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false, id, waited = false, noStores = false } = {}) {
+  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false, id, waited = false, noStores = false, ...how } = {}) {
     const tokens = Array.isArray(toTokens) ? toTokens : [toTokens]
     if (!peerEncPub) {
       // Si la app no lo dice, lo dice el SALUDO: `helloTo` dejó apuntado de quién es
@@ -1425,7 +1484,7 @@ export class WebSocketProxyClient {
     // mensaje del camino que toca sale en partes. El tamaño de parte lo decide el camino
     // de ahora: el canal directo admite mucho menos por mensaje que el proxio.
     const m = this._measure(payload)
-    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar, id, waited, noStores)
+    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar, id, waited, noStores, how)
     let direct = tokens.length === 1 && !!this._directFor(tokens[0])
     let size = m.bin ? (direct ? DIRECT_PART_BYTES : PROXY_PART_BYTES) : (direct ? DIRECT_PART_CHARS : PROXY_PART_CHARS)
     const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
@@ -1472,15 +1531,20 @@ export class WebSocketProxyClient {
    * Sellar y mandar a UN token cuyo dueño se conoce, por el camino que decide la escalera
    * (route.decision.js). Lo que la escalera dice es lo que se hace: aquí solo se ejecuta.
    * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar @param {string} [id] @param {boolean} [waited] @param {boolean} [noStores]
+   * @param {{ quiet?: boolean, ephemeral?: boolean, app?: string, ring?: object, about?: any }} [how]
    */
-  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar, id, waited = false, noStores = false) {
+  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar, id, waited = false, noStores = false, { about, ...how } = {}) {
     if (this._local?.available && !this._local.isOpen(token)) await this._openLocal([peerPubkey])
     const r = await this._decideRoute(token, m, 'token', peerPubkey, waited, noStores)
     if (r.error !== 'none') throw this._routeError(r, m)
-    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], payload, m, { peerEncPub, pilar, id }, 0, { [peerPubkey]: token }); return }
+    // A LA MISMA APP y timbrando igual, también si acaba en la cola: el acuse que caía de un token
+    // muerto perdía el `quiet` y hacía sonar el teléfono sin nada que enseñar.
+    const app = how.app || this._tokenApps.get(token) || undefined
+    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], payload, m, { ...how, ...(app ? { app } : {}), peerEncPub, pilar, id }, 0, { [peerPubkey]: token }); return }
     const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
+    const ringing = this._ringing(about ?? payload, peerEncPub, { ...how, app })
     // Entero: por el canal abierto, o por el proxio subiendo de escalón por debajo.
-    if (!r.parts) { this._sendToTokenOrQueue(token, await sealPiece(m.bin ? m.whole : payload), peerPubkey); return }
+    if (!r.parts) { this._sendToTokenOrQueue(token, await sealPiece(m.bin ? m.whole : payload), peerPubkey, { app, ringing }); return }
     // En partes, por el canal directo o por el proxio en vivo. Si el token muere a mitad, lo que
     // quede iría a la cola por pubkey solo si el mensaje entero cabe ahí; si el canal directo se
     // cae, lo que dice `ifChannelDrops`.
@@ -1491,7 +1555,7 @@ export class WebSocketProxyClient {
     const split = m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size)
     this._sentParts.keep(split, { bin: m.bin, to: [peerPubkey], pilar, bytes: m.len })
     for (const piece of split) {
-      await this._sendPiece(token, await sealPiece(piece), peerPubkey, queueFallback, relayFallback)
+      await this._sendPiece(token, await sealPiece(piece), peerPubkey, queueFallback, relayFallback, { app, ringing })
     }
   }
 
@@ -1607,14 +1671,15 @@ export class WebSocketProxyClient {
    * @param {string} peerPubkey
    * @param {boolean} queueFallback
    * @param {boolean} [relayFallback]
+   * @param {{ app?: string, ringing?: Ringing | null }} [how]
    */
-  async _sendPiece (token, envelope, peerPubkey, queueFallback, relayFallback = true) {
+  async _sendPiece (token, envelope, peerPubkey, queueFallback, relayFallback = true, how = {}) {
     const d = this._directFor(token)
     if (d && await d.sendDirect(token, this._wire(envelope))) return
     if (!relayFallback) {
       throw errorWithCode('the direct channel closed in the middle of a message too big for the proxy', 'direct-lost')
     }
-    this._sendToTokenOrQueue(token, envelope, peerPubkey, { queueFallback, skipDirect: true })
+    this._sendToTokenOrQueue(token, envelope, peerPubkey, { ...how, queueFallback, skipDirect: true })
     await new Promise((r) => setTimeout(r, 20))
   }
 
@@ -1716,10 +1781,10 @@ export class WebSocketProxyClient {
    * @param {string} token
    * @param {any} envelope
    * @param {string} peerPubkey
-   * @param {{ queueFallback?: boolean, skipDirect?: boolean, app?: string | null }} [opts]  `app`: a
-   *   qué app va si sale por la pubkey; sin ella, la que dijo el saludo de ese token
+   * @param {{ queueFallback?: boolean, skipDirect?: boolean, app?: string | null, ringing?: Ringing | null }} [opts]  `app`: a
+   *   qué app va si sale por la pubkey; sin ella, la que dijo el saludo de ese token. `ringing`: cómo timbra
    */
-  _sendToTokenOrQueue (token, envelope, peerPubkey, { queueFallback = true, skipDirect = false, app = null } = {}) {
+  _sendToTokenOrQueue (token, envelope, peerPubkey, { queueFallback = true, skipDirect = false, app = null, ringing = null } = {}) {
     if (this.requireSealed && !this._isSealed(envelope)) {
       throw errorWithCode('requireSealed: refusing to send a directed message in the clear — use sendSealedTo()', 'unsealed')
     }
@@ -1728,7 +1793,7 @@ export class WebSocketProxyClient {
     const id = `msg_${this._nextId++}`
     const timer = setTimeout(() => this._tokenWatch.delete(id), 15000)
     timer.unref?.()
-    this._tokenWatch.set(id, { token, envelope, peerPubkey, timer, queueFallback, app: checkApp(app) || this._tokenApps.get(token) || null })
+    this._tokenWatch.set(id, { token, envelope, peerPubkey, timer, queueFallback, app: checkApp(app) || this._tokenApps.get(token) || null, ringing })
     try {
       this._sendRaw({ to: [token], message: messageStr, id })
     } catch (e) {
@@ -1756,7 +1821,12 @@ export class WebSocketProxyClient {
       return
     }
     // A LA MISMA APP: por pubkey, sin app el proxio no timbra a ninguna (proxio ≥ 1.14.0).
-    try { this._sendByPubkeyRaw([w.peerPubkey], w.envelope, { ...(w.app ? { app: w.app } : {}), keep: true }) } catch (e) { this._emit('error', { type: 'client', error: /** @type {{ message?: string }} */ (e).message, code: codeOf(e) }) }
+    // Y TIMBRANDO COMO IBA A TIMBRAR: un acuse sigue callado y un DM lleva su marca.
+    const send = (/** @type {{ quiet?: true, ring?: object }} */ how = {}) => {
+      try { this._sendByPubkeyRaw([w.peerPubkey], w.envelope, { ...(w.app ? { app: w.app } : {}), ...how, keep: true }) } catch (e) { this._emit('error', { type: 'client', error: /** @type {{ message?: string }} */ (e).message, code: codeOf(e) }) }
+    }
+    const how = w.ringing?.()
+    if (how instanceof Promise) how.then(send); else send(how)
   }
 
   // ---------- el saludo: de quién es este token ----------
@@ -1885,7 +1955,7 @@ export class WebSocketProxyClient {
         stop = () => { off(); clearTimeout(timer) }
       })
       answered.catch(() => {})   // si no salió, se dice eso y no «no contestó»
-      await this.sendSealedTo(token, { ...question, rek: reply.encPub }, { peerPubkey, peerEncPub, pilar: true })
+      await this.sendSealedTo(token, { ...question, rek: reply.encPub }, { peerPubkey, peerEncPub, pilar: true, quiet: true })
       return await answered
     } finally { stop(); forget() }
   }
@@ -2782,7 +2852,7 @@ export class WebSocketProxyClient {
       // A la app de quien la pidió: con otra, el proxio la guarda para esa app y no le llega nunca.
       const app = this._tokenApps.get(from)
       if (this._isSuperpeer && this._nodeClaim && fromPk && app) {
-        this.sendSealed([fromPk], { t: NODE_CLAIM_TAG, claim: this._nodeClaim }, { app })
+        this.sendSealed([fromPk], { t: NODE_CLAIM_TAG, claim: this._nodeClaim }, { app, quiet: true })
           .catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'node-claim-send-failed', error: e }))
       }
       return
@@ -3361,7 +3431,7 @@ export class WebSocketProxyClient {
         if (!NOT_CONFIGURED.has(code)) this._emit('error', { type: 'transport_step_failed', step, code, to: use, id: mid, error: e })
         continue
       }
-      await this.sendSealed(use, { ...notice, via: step, rid: this._instanceId }, { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts })
+      await this.sendSealed(use, { ...notice, via: step, rid: this._instanceId }, { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts, about: payload })
       this._keepBig(mid, { payload, m, opts: { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts }, step: i, pks: use })
       rest = rest.filter((pk) => !use.includes(pk))
     }
@@ -3388,7 +3458,7 @@ export class WebSocketProxyClient {
     }
     const { peerEncPub, pilar, id, ...rest } = opts
     for (const { pk, token } of where) {
-      if (token) await this.sendSealedTo(token, payload, { peerPubkey: pk, peerEncPub, pilar, id, waited: true, noStores: true })
+      if (token) await this.sendSealedTo(token, payload, { ...rest, peerPubkey: pk, peerEncPub, pilar, id, waited: true, noStores: true })
     }
     const queued = where.filter(({ token }) => !token).map(({ pk }) => pk)
     if (queued.length) await this._sendSealedByPubkey(queued, payload, m, { peerEncPub, pilar, ...rest })
@@ -3464,7 +3534,7 @@ export class WebSocketProxyClient {
       return
     }
     const ask = { [PARTS_ASK_TAG]: { id: info.id, miss: info.miss } }
-    const sent = seen.from ? this.sendSealedTo(seen.from, ask, { peerPubkey: pk }) : this.sendSealed([pk], ask, { quiet: true })
+    const sent = seen.from ? this.sendSealedTo(seen.from, ask, { peerPubkey: pk, quiet: true }) :this.sendSealed([pk], ask, { quiet: true })
     sent.catch((e) => this._emit('error', { type: 'parts_ask_failed', id: info.id, code: codeOf(e) || 'send-failed', error: e }))
   }
 
@@ -3487,8 +3557,9 @@ export class WebSocketProxyClient {
       for (const i of ask.miss) {
         if (i >= sent.pieces.length) continue
         const envelope = await sealPiece(sent.pieces[i])
-        if (from) await this._sendPiece(from, envelope, to, true, true)
-        else this._sendByPubkeyRaw([to], envelope, { keep: true })
+        // Callado: quien pide partes está despierto, y el mensaje ya timbró.
+        if (from) await this._sendPiece(from, envelope, to, true, true, { ringing: () => ({ quiet: true }) })
+        else this._sendByPubkeyRaw([to], envelope, { quiet: true, keep: true })
       }
     } catch (e) {
       this._emit('error', { type: 'send_failed', id: ask.id, to, code: codeOf(e) || 'send-failed', error: e })
@@ -3505,7 +3576,7 @@ export class WebSocketProxyClient {
     if (!pk || !mailboxMessageId(notice) || typeof notice.rid !== 'string') return false
     const status = /** @type {any} */ (e)?.status
     try {
-      await this.sendSealedTo(from, { t: MAILBOX_NACK_TAG, id: notice.id, rid: notice.rid, via: notice.via, code: codeOf(e) || 'mailbox-failed', ...(typeof status === 'number' ? { status } : {}) }, { peerPubkey: pk })
+      await this.sendSealedTo(from, { t: MAILBOX_NACK_TAG, id: notice.id, rid: notice.rid, via: notice.via, code: codeOf(e) || 'mailbox-failed', ...(typeof status === 'number' ? { status } : {}) }, { peerPubkey: pk, quiet: true })
       return true
     } catch (_) { return false }
   }
