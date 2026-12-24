@@ -19,6 +19,7 @@ export { CDN_TAG, CDN_KEEP_MS, CDN_MAX_HASHES, CDN_MAX_BYTES, CDN_RELAY_MAX_BYTE
 export { PART_TAG, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 export { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 export { logStats, formatStats, netReport, splitPeers } from './stats-log.js'
+export { RING_MARK_PAD, RING_SEALED_MAX, isMarkId } from './ring-mark.js'
 export { encodeContact, decodeContact, KIND_PAIR, KIND_CONTACT } from './ble/wire.js'
 export { TRANSPORT_DRAWER, TURN_TTL_S, transportStatus, turnProvider, iceServersFrom, mailboxConfig, mailboxUrlsFrom } from './profileTransport.js'
 

@@ -795,6 +795,35 @@ El Service Worker, al recibir el timbre, hace `postMessage({ type: 'cc-push-ring
 
 > **Privacidad:** vos nunca manejás la push-subscription de un contacto — solo su pubkey. "Mandarle un push" no es una acción aparte: es `sendByPubkey(pubkeyDelAmigo, ...)`; si está offline, el proxy le toca el timbre solo.
 
+### La marca del timbre: de qué es, sellado
+
+El timbre no dice de quién es ni de qué. Con `ringMark`, quien envía lo dice sellado al aparato que
+recibe, y el proxio lo copia en el timbre (`sealed`) sin poder abrirlo:
+
+```js
+new WebSocketProxyClient({ …, ringMark: (payload, { app }) => ({ k: 'msg', m: payload.mid, c: '' }) })
+// k: 'msg' | 'req' | 'seen' → timbra con marca · 'none' → va callado · null → timbra sin marca
+
+const { mark, from } = await client.openRing(ring.sealed)   // sin red; `from`: la llave que la selló
+```
+
+- El pilar no sabe qué es cada mensaje: la tabla la pone la app (`@dotrino/profile/friends` trae la del
+  messenger). Sin `ringMark`, todo como siempre.
+- Todas las marcas miden lo mismo. `m` y `c`: hasta 64 caracteres ASCII visibles; si no, sale sin marca.
+- `openRing` solo dice qué llave la selló: si se le cree lo decide la app, con su libreta.
+- `quiet` y la marca se conservan al caer de un token muerto a la cola, y en cada parte.
+- **El service worker no puede abrirla**: la llave no sale del iframe de la identidad. Si hay una ventana
+  escondida, le manda `cc-push-ring` con un puerto y espera 3 s:
+
+```js
+navigator.serviceWorker.addEventListener('message', async (ev) => {
+  if (ev.data?.type !== 'cc-push-ring' || !ev.ports[0]) return
+  ev.ports[0].postMessage({ show: await whatToShow(ev.data.payload.sealed) })  // { title, body, tag, url }, o null: nada
+})
+```
+
+  Sin ventana, o si no contesta, sale el aviso genérico.
+
 ## Despertar a una bóveda que no vive conectada (0.37.0+)
 
 Una bóveda en una función (AWS Lambda) no puede quedarse conectada: solo existe mientras

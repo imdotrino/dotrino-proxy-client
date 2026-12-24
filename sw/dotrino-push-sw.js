@@ -9,6 +9,13 @@
  *      contenido — el contenido real lo baja la app al abrirse).
  *   3. Al hacer click: enfoca/abre la app.
  *
+ * LA MARCA DEL TIMBRE (`sealed`: de qué es, sellado; src/ring-mark.js). Aquí NO se puede abrir: la
+ * llave privada vive en el iframe de la identidad y no sale. Si hay una ventana escondida, se le
+ * pregunta a ella, que la abre sin red: el mensaje `cc-push-ring` lleva entonces un puerto, y la app
+ * contesta por él `{ show }`: `{ title, body, tag, url }` para enseñar eso, o `null` para no enseñar
+ * nada. Si no contesta a tiempo (o no hay ventana) sale el aviso genérico, porque el navegador obliga
+ * a enseñar algo (`userVisibleOnly`): lo que no se avisa, quien lo manda no lo hace timbrar.
+ *
  * La app debe servir este archivo desde su propio origen (cópialo a tu carpeta
  * pública, p.ej. /public/) y pasarlo como `swPath` a `enablePush()`. Puedes
  * personalizar título/cuerpo/idioma editando las constantes de abajo o
@@ -24,7 +31,7 @@ const DEFAULT_URL = '/'
 // app, y un nombre global de más chocaría con los suyos.
 
 ;/** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).addEventListener('push', (event) => {
-  /** @type {{ title?: string, body?: string, tag?: string, url?: string, account?: string, ref?: string }} */
+  /** @type {{ title?: string, body?: string, tag?: string, url?: string, account?: string, ref?: string, sealed?: string }} */
   let payload = {}
   try { payload = event.data ? event.data.json() : {} } catch (_) { payload = {} }
 
@@ -48,13 +55,25 @@ const DEFAULT_URL = '/'
       try { await (await caches.open('dotrino-waiting')).put('/__dotrino-waiting/' + encodeURIComponent(payload.account), new Response('1')) } catch (e) { console.warn('[dotrino-push] waiting:', e) }
     }
     const wins = await /** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).clients.matchAll({ type: 'window', includeUncontrolled: true })
-    // Avisar a toda ventana abierta para que drene la cola del proxy.
-    for (const c of wins) {
-      try { c.postMessage({ type: 'cc-push-ring', payload }) } catch (_) {}
-    }
     const visible = wins.some(c => c.visibilityState === 'visible' || c.focused)
+    const ask = !visible && typeof payload.sealed === 'string' && wins.length > 0
+    // Avisar a toda ventana abierta para que drene la cola del proxy. Con marca y sin ninguna a la
+    // vista, además se le pregunta qué enseñar: vale la primera que conteste.
+    const answer = await new Promise((/** @type {(a: any) => void} */ resolve) => {
+      for (const c of wins) {
+        try {
+          if (!ask) { c.postMessage({ type: 'cc-push-ring', payload }); continue }
+          const { port1, port2 } = new MessageChannel()
+          port1.onmessage = (e) => { port1.close(); resolve(e.data) }
+          c.postMessage({ type: 'cc-push-ring', payload }, [port2])
+        } catch (e) { console.warn('[dotrino-push] window:', e) }
+      }
+      if (ask) setTimeout(() => resolve(null), 3000); else resolve(null)
+    })
     // Si hay una ventana visible, no hace falta notificar.
     if (visible) return
+    if (answer && answer.show === null) return
+    if (answer && answer.show) payload = { ...payload, ...answer.show }
     await /** @type {ServiceWorkerGlobalScope} */ (/** @type {unknown} */ (self)).registration.showNotification(payload.title || DEFAULT_TITLE, /** @type {NotificationOptions & { renotify?: boolean }} */ ({
       body: payload.body || DEFAULT_BODY,
       tag: payload.tag || (payload.account ? 'cc-ring-' + payload.account : 'cc-ring'),
